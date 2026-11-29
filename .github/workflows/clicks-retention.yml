@@ -302,11 +302,25 @@ jobs:
           STAMP=$(echo "$KEY" | cut -d/ -f2)
           aws s3api get-object --bucket "$R2_BUCKET_NAME" --key "$KEY" --endpoint-url "$R2_ENDPOINT" export/baseline-manifest.csv >/dev/null
           echo "baseline stamp=$STAMP — purging classes: $PURGE_CLASSES"
+          # Concurrency guard (adversary fix, ADVERSARY-BOTDELETE q6): a dispatch that died
+          # mid-delete leaves its aggregate in clicks_bot_daily while a re-dispatch would
+          # re-export a smaller regrowth window and the upsert would overwrite those clicks
+          # away, with reconcile still green. So: never start under an IN_PROGRESS marker.
+          MARKER_KEY="clicks-bot-archive-ongoing/IN_PROGRESS"
+          MARKER_FILE=$(mktemp)
+          if aws s3api get-object --bucket "$R2_BUCKET_NAME" --key "$MARKER_KEY" "$MARKER_FILE" --endpoint-url "$R2_ENDPOINT" >/dev/null 2>&1; then
+            echo "REFUSING: IN_PROGRESS marker present — another purge dispatch started and never completed. Marker contents:"
+            cat "$MARKER_FILE"
+            echo "Refusing to delete under it. Reconcile that run first (its aggregates are already in clicks_bot_daily; deleted ids are gone, the rest of its class files are intact on R2), then delete marker object clicks-bot-archive-ongoing/IN_PROGRESS and re-dispatch."
+            rm -f "$MARKER_FILE"
+            exit 1
+          fi
+          rm -f "$MARKER_FILE"
           IFS=',' read -ra SELECTED <<< "$PURGE_CLASSES"
           # PASS 1 — verify archives, export regrowth, aggregate locally. NO deletes here:
           # the daily aggregate of exactly the rows this dispatch will delete must land in
           # public.clicks_bot_daily and the archive CSV before the first delete statement.
-          BEXP_SUM=0; REXP_SUM=0
+          BEXP_SUM=0; REXP_SUM=0; REHEARSED=0
           for CLASS in "${SELECTED[@]}"; do
             ROW=$(awk -F, -v c="$CLASS" '$1==c{print; exit}' export/baseline-manifest.csv)
             if [ -z "$ROW" ]; then echo "REFUSING: class '$CLASS' not in baseline manifest"; exit 1; fi
@@ -320,6 +334,20 @@ jobs:
             LOCAL_N=$(python3 -c 'import csv, sys; print(sum(1 for _ in csv.reader(open(sys.argv[1]))) - 1)' export/purge-tmp/${CLASS}.csv)
             if [ "$LOCAL_N" -ne "$EXPORTED" ]; then
               echo "REFUSING: $CLASS archive holds $LOCAL_N rows, manifest says $EXPORTED"; exit 1
+            fi
+            # Restore rehearsal (rollback proof, production untouched): one archived class
+            # slice is loaded into a temp table inside a transaction that is rolled back;
+            # the count must equal the manifest. Proves the re-import path works before
+            # any real delete depends on it.
+            if [ "$REHEARSED" -eq 0 ]; then
+              REHEARSE_N=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
+                -c "BEGIN; CREATE TEMP TABLE rehearse_restore (id uuid, source text, landing_page text, referrer text, user_agent text, created_at timestamptz); COPY rehearse_restore FROM STDIN WITH (FORMAT csv, HEADER true); SELECT count(*) FROM rehearse_restore; ROLLBACK;" \
+                < export/purge-tmp/${CLASS}.csv)
+              if [ "$REHEARSE_N" -ne "$EXPORTED" ]; then
+                echo "RESTORE REHEARSAL FAILED for $CLASS: temp table loaded $REHEARSE_N rows, manifest says $EXPORTED — aborting before any delete"; exit 1
+              fi
+              REHEARSED=1
+              echo "restore rehearsal: $CLASS temp-table load = $REHEARSE_N rows == manifest $EXPORTED (transaction rolled back, production untouched)"
             fi
             tail -n +2 export/purge-tmp/${CLASS}.csv | cut -d, -f1 > export/purge-tmp/${CLASS}.ids
             python3 -c 'import csv, sys, collections; c = collections.Counter((r[5][:10], r[1]) for i, r in enumerate(csv.reader(open(sys.argv[1]))) if i > 0); w = csv.writer(open(sys.argv[2], "w", newline="")); [w.writerow([d, s, sys.argv[3], n]) for (d, s), n in sorted(c.items())]' export/purge-tmp/${CLASS}.csv export/purge-tmp/agg_${CLASS}.csv "$CLASS"
@@ -399,6 +427,17 @@ jobs:
               --endpoint-url "$R2_ENDPOINT" >/dev/null
           fi
           echo "aggregate upserted to public.clicks_bot_daily: groups=$(($(wc -l < "$AGG") - 1)) clicks=$AGG_SUM; CSV at clicks-bot-archive-ongoing/${RT_STAMP}/botclass-daily.csv"
+          # IN_PROGRESS marker: written after the aggregate upsert, BEFORE the first delete.
+          # If this dispatch dies mid-delete, the marker survives and every later dispatch
+          # refuses (see the guard at the top) — protecting clicks_bot_daily from an
+          # overwrite by a re-dispatch whose regrowth window no longer contains this run's
+          # already-deleted rows. Cleared only after pass 2 completes fully.
+          printf 'run_id=%s\nrun_url=%s/%s/actions/runs/%s\nstarted_utc=%s\nagg_stamp=%s\nclasses=%s\nagg_clicks=%s\nbaseline_stamp=%s\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$RT_TS" "$RT_STAMP" "$PURGE_CLASSES" "$AGG_SUM" "$STAMP" > export/in-progress-marker.txt
+          aws s3api put-object --bucket "$R2_BUCKET_NAME" \
+            --key "$MARKER_KEY" --body "export/in-progress-marker.txt" \
+            --endpoint-url "$R2_ENDPOINT" >/dev/null
+          echo "IN_PROGRESS marker written (run $GITHUB_RUN_ID, $RT_TS) — deletes may start"
           # PASS 2 — deletes (archives verified, aggregate already written)
           DELETED_SUM=0; MISSING_SUM=0
           for CLASS in "${SELECTED[@]}"; do
@@ -442,6 +481,8 @@ jobs:
             echo "already_missing = archived ids already gone via the expired-class path (>90d); residual_after = rows matching class predicate post-purge (post-timestamp inserts only)"
           } > export/reconcile.txt
           cat export/reconcile.txt
+          aws s3api delete-object --bucket "$R2_BUCKET_NAME" --key "$MARKER_KEY" --endpoint-url "$R2_ENDPOINT" >/dev/null
+          echo "pass 2 complete — IN_PROGRESS marker cleared"
         env:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
