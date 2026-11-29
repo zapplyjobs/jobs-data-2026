@@ -306,6 +306,9 @@ jobs:
           # mid-delete leaves its aggregate in clicks_bot_daily while a re-dispatch would
           # re-export a smaller regrowth window and the upsert would overwrite those clicks
           # away, with reconcile still green. So: never start under an IN_PROGRESS marker.
+          # KNOWN LIMIT (AdversaryBotDelete delta): a marker-READ failure here is treated as
+          # no-marker — a narrow bypass window; a pass-1 download or verification failure
+          # still aborts safely before any delete.
           MARKER_KEY="clicks-bot-archive-ongoing/IN_PROGRESS"
           MARKER_FILE=$(mktemp)
           if aws s3api get-object --bucket "$R2_BUCKET_NAME" --key "$MARKER_KEY" "$MARKER_FILE" --endpoint-url "$R2_ENDPOINT" >/dev/null 2>&1; then
@@ -340,9 +343,13 @@ jobs:
             # the count must equal the manifest. Proves the re-import path works before
             # any real delete depends on it.
             if [ "$REHEARSED" -eq 0 ]; then
+              # psql -At -c with multiple statements still prints command tags
+              # (BEGIN / CREATE TABLE / COPY n / count / ROLLBACK) — the bare-digit line
+              # is the count; awk picks it (caught by AdversaryBotDelete delta check:
+              # the raw capture broke the integer comparison in CI)
               REHEARSE_N=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
                 -c "BEGIN; CREATE TEMP TABLE rehearse_restore (id uuid, source text, landing_page text, referrer text, user_agent text, created_at timestamptz); COPY rehearse_restore FROM STDIN WITH (FORMAT csv, HEADER true); SELECT count(*) FROM rehearse_restore; ROLLBACK;" \
-                < export/purge-tmp/${CLASS}.csv)
+                < export/purge-tmp/${CLASS}.csv | awk '/^[0-9]+$/{print; exit}')
               if [ "$REHEARSE_N" -ne "$EXPORTED" ]; then
                 echo "RESTORE REHEARSAL FAILED for $CLASS: temp table loaded $REHEARSE_N rows, manifest says $EXPORTED — aborting before any delete"; exit 1
               fi
@@ -483,6 +490,12 @@ jobs:
           cat export/reconcile.txt
           aws s3api delete-object --bucket "$R2_BUCKET_NAME" --key "$MARKER_KEY" --endpoint-url "$R2_ENDPOINT" >/dev/null
           echo "pass 2 complete — IN_PROGRESS marker cleared"
+          # RECOVERY RUNBOOK (marker left by a dead run — reached only via manual marker
+          # removal, see the refusal at the top): re-dispatch FIRST (its pass 1 re-aggregates
+          # and re-upserts the full window it will delete). Only if a top-up is needed
+          # afterwards, add additively from the dead run's completed-class regrowth CSVs under
+          # its agg_stamp — NEVER by merging that run's botclass-daily.csv whole, which would
+          # double-count its baseline rows.
         env:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
