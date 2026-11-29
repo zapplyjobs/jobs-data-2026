@@ -84,9 +84,10 @@ concurrency:
 jobs:
   retention:
     runs-on: ubuntu-latest
-    # 90 min: the one-time baseline export moves ~2.75M rows in primary-key slices inside
-    # month windows (first attempt: 60 min was consumed by the whole-table id-keyset walk —
-    # fixed by the window bound; routine weekly runs stay well inside this).
+    # 90 min: the one-time baseline export moves ~2.0M rows (true v2 archived total:
+    # 2,002,215 across the six classes) in primary-key slices inside month windows
+    # (first attempt: 60 min was consumed by the whole-table id-keyset walk — fixed by
+    # the window bound; routine weekly runs stay well inside this).
     timeout-minutes: 90
     env:
       RETENTION_DAYS: ${{ github.event.inputs.days || ((github.event_name == 'schedule' || github.event_name == 'push') && '90') || '180' }}
@@ -254,8 +255,12 @@ jobs:
       # timestamp with the hold exclusions re-applied per statement, then archive the
       # post-baseline regrowth to the non-rotated clicks-bot-archive-ongoing/ prefix
       # BEFORE deleting it in one slice whose upper bound is that export's timestamp.
-      # Per-class reconcile counts go to the run summary. Rollback: re-import the
-      # archived CSV by uuid id, then ANALYZE.
+      # BEFORE any delete, a daily aggregate (date, source, traffic_class, clicks) of
+      # exactly the rows about to be deleted is upserted into public.clicks_bot_daily
+      # (created if absent; rerun-idempotent; outside rotation) and written as a CSV
+      # next to the ongoing archive manifest; a reconcile line in the run summary proves
+      # aggregate clicks == deleted + already_missing. Per-class reconcile counts go to
+      # the run summary. Rollback: re-import the archived CSV by uuid id, then ANALYZE.
       - name: Purge archived bot classes (dispatch only, id-based, archive-verified)
         if: env.MODE == 'execute' && env.BOT_PURGE == 'execute' && github.event_name == 'workflow_dispatch'
         run: |
@@ -298,6 +303,10 @@ jobs:
           aws s3api get-object --bucket "$R2_BUCKET_NAME" --key "$KEY" --endpoint-url "$R2_ENDPOINT" export/baseline-manifest.csv >/dev/null
           echo "baseline stamp=$STAMP — purging classes: $PURGE_CLASSES"
           IFS=',' read -ra SELECTED <<< "$PURGE_CLASSES"
+          # PASS 1 — verify archives, export regrowth, aggregate locally. NO deletes here:
+          # the daily aggregate of exactly the rows this dispatch will delete must land in
+          # public.clicks_bot_daily and the archive CSV before the first delete statement.
+          BEXP_SUM=0; REXP_SUM=0
           for CLASS in "${SELECTED[@]}"; do
             ROW=$(awk -F, -v c="$CLASS" '$1==c{print; exit}' export/baseline-manifest.csv)
             if [ -z "$ROW" ]; then echo "REFUSING: class '$CLASS' not in baseline manifest"; exit 1; fi
@@ -312,22 +321,14 @@ jobs:
             if [ "$LOCAL_N" -ne "$EXPORTED" ]; then
               echo "REFUSING: $CLASS archive holds $LOCAL_N rows, manifest says $EXPORTED"; exit 1
             fi
-            echo "class=$CLASS baseline=$EXPORTED rows (min=$MIN_ID max=$MAX_ID, exported_at=$BASELINE_TS) — deleting by exported id"
             tail -n +2 export/purge-tmp/${CLASS}.csv | cut -d, -f1 > export/purge-tmp/${CLASS}.ids
-            DELETED=0
-            for CHUNKFILE in $(split -l 10000 export/purge-tmp/${CLASS}.ids export/purge-tmp/${CLASS}.chunk_); do
-              IDS=$(sed "s/^/'/; s/\$/'/" "$CHUNKFILE" | paste -sd, -)
-              DEL=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
-                -c "WITH d AS (DELETE FROM zapply_analytics_clicks WHERE id = ANY(ARRAY[$IDS]::uuid[]) AND created_at <= '$BASELINE_TS' AND $NOTHOLD RETURNING 1) SELECT count(*) FROM d")
-              DELETED=$((DELETED + DEL))
-              rm -f "$CHUNKFILE"
-            done
-            echo "  class=$CLASS baseline ids deleted=$DELETED already_missing=$((EXPORTED - DELETED))"
+            python3 -c 'import csv, sys, collections; c = collections.Counter((r[5][:10], r[1]) for i, r in enumerate(csv.reader(open(sys.argv[1]))) if i > 0); w = csv.writer(open(sys.argv[2], "w", newline="")); [w.writerow([d, s, sys.argv[3], n]) for (d, s), n in sorted(c.items())]' export/purge-tmp/${CLASS}.csv export/purge-tmp/agg_${CLASS}.csv "$CLASS"
+            BEXP_SUM=$((BEXP_SUM + EXPORTED))
             RCOUNT=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
               -c "SELECT count(*) FROM zapply_analytics_clicks WHERE $WHERE AND created_at > '$BASELINE_TS' AND created_at <= '$RT_TS'")
-            RDEL=0; REXP=0
+            REXP=0
             if [ "$RCOUNT" -gt 0 ]; then
-              echo "  class=$CLASS regrowth rows=$RCOUNT since baseline — archiving before delete"
+              echo "  class=$CLASS regrowth rows=$RCOUNT since baseline — archiving now (its delete is pass 2)"
               RCSV="export/ongoing/${CLASS}.csv"
               echo "id,source,landing_page,referrer,user_agent,created_at" > "$RCSV"
               LAST=""; RMIN=""; RMAX=""; REXP=0
@@ -345,8 +346,9 @@ jobs:
                 if [ "$N" -lt 10000 ]; then break; fi
               done
               if [ "$REXP" -ne "$RCOUNT" ]; then
-                echo "COUNT PARITY FAILED for $CLASS regrowth: exported=$REXP forecast=$RCOUNT — aborting before its delete"; exit 1
+                echo "COUNT PARITY FAILED for $CLASS regrowth: exported=$REXP forecast=$RCOUNT — aborting before any delete"; exit 1
               fi
+              python3 -c 'import csv, sys, collections; c = collections.Counter((r[5][:10], r[1]) for i, r in enumerate(csv.reader(open(sys.argv[1]))) if i > 0); w = csv.writer(open(sys.argv[2], "w", newline="")); [w.writerow([d, s, sys.argv[3], n]) for (d, s), n in sorted(c.items())]' "$RCSV" export/purge-tmp/agg_R_${CLASS}.csv "$CLASS"
               gzip -f "$RCSV"
               aws s3api put-object --bucket "$R2_BUCKET_NAME" \
                 --key "clicks-bot-archive-ongoing/${RT_STAMP}/${CLASS}.csv.gz" --body "$RCSV.gz" \
@@ -357,28 +359,86 @@ jobs:
               SZ=$(stat -c%s "$RCSV.gz")
               [ "$UP" = "$SZ" ] || { echo "upload verify failed for $CLASS regrowth"; exit 1; }
               echo "$CLASS,$RCOUNT,$REXP,$RMIN,$RMAX,$RT_TS" >> "$OM"
-              RDEL=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
-                -c "WITH d AS (DELETE FROM zapply_analytics_clicks WHERE $WHERE AND created_at > '$BASELINE_TS' AND created_at <= '$RT_TS' RETURNING 1) SELECT count(*) FROM d")
-              if [ "$RDEL" -ne "$RCOUNT" ]; then
-                echo "RECONCILE FAILED for $CLASS regrowth: deleted=$RDEL archived=$RCOUNT"; exit 1
-              fi
               rm -f "$RCSV.gz"
-              echo "  class=$CLASS regrowth archived=$REXP deleted=$RDEL"
+              echo "  class=$CLASS regrowth archived=$REXP"
             fi
-            RESIDUAL=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
-              -c "SELECT count(*) FROM zapply_analytics_clicks WHERE $WHERE")
-            echo "$CLASS,$EXPORTED,$DELETED,$((EXPORTED - DELETED)),$REXP,$RDEL,$RESIDUAL" >> export/reconcile.csv
-            rm -f export/purge-tmp/${CLASS}.csv export/purge-tmp/${CLASS}.ids
+            printf '%s\n' "$EXPORTED,$BASELINE_TS,$RCOUNT" > export/purge-tmp/${CLASS}.meta
+            REXP_SUM=$((REXP_SUM + REXP))
+            echo "class=$CLASS baseline=$EXPORTED verified (min=$MIN_ID max=$MAX_ID, exported_at=$BASELINE_TS)"
           done
+          # DAILY AGGREGATE — one row per (date, source, traffic_class) counting exactly the
+          # rows this dispatch deletes: computed from the same exported id sets as the deletes,
+          # so aggregate equals deleted to the row (minus ids already gone via the >90d path,
+          # which the reconcile line reports). Written BEFORE any delete to (1) the upsert
+          # table public.clicks_bot_daily — created if absent, unique on the three keys,
+          # rerun-idempotent, touched by no other step and by no rotation — and (2) a CSV next
+          # to the ongoing archive manifest in the non-rotated prefix.
+          AGG="export/botclass-daily.csv"
+          echo "date,source,traffic_class,clicks" > "$AGG"
+          cat export/purge-tmp/agg_*.csv >> "$AGG"
+          AGG_SUM=$(python3 -c 'import csv, sys; print(sum(int(r[3]) for r in csv.reader(open(sys.argv[1])) if r and r[0] != "date"))' "$AGG")
+          if [ "$AGG_SUM" -ne "$((BEXP_SUM + REXP_SUM))" ]; then
+            echo "AGGREGATE PARITY FAILED: agg clicks=$AGG_SUM vs exported rows=$((BEXP_SUM + REXP_SUM)) — aborting before any delete"; exit 1
+          fi
+          psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 \
+            -c "CREATE TABLE IF NOT EXISTS public.clicks_bot_daily (date date, source text, traffic_class text, clicks bigint, CONSTRAINT clicks_bot_daily_uk UNIQUE (date, source, traffic_class))"
+          cat "$AGG" | psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 \
+            -c "CREATE TEMP TABLE agg_stage (date date, source text, traffic_class text, clicks bigint); COPY agg_stage FROM STDIN WITH (FORMAT csv, HEADER true); INSERT INTO public.clicks_bot_daily SELECT date, source, traffic_class, clicks FROM agg_stage ON CONFLICT (date, source, traffic_class) DO UPDATE SET clicks = EXCLUDED.clicks;"
+          aws s3api put-object --bucket "$R2_BUCKET_NAME" \
+            --key "clicks-bot-archive-ongoing/${RT_STAMP}/botclass-daily.csv" --body "$AGG" \
+            --endpoint-url "$R2_ENDPOINT" >/dev/null
+          UP=$(aws s3api head-object --bucket "$R2_BUCKET_NAME" \
+            --key "clicks-bot-archive-ongoing/${RT_STAMP}/botclass-daily.csv" \
+            --query ContentLength --output text --endpoint-url "$R2_ENDPOINT")
+          SZ=$(stat -c%s "$AGG")
+          [ "$UP" = "$SZ" ] || { echo "upload verify failed for botclass-daily.csv"; exit 1; }
           OKEY=$(awk 'NR>1{c++} END{print c+0}' "$OM")
           if [ "$OKEY" -gt 0 ]; then
             aws s3api put-object --bucket "$R2_BUCKET_NAME" \
               --key "clicks-bot-archive-ongoing/${RT_STAMP}/manifest.csv" --body "$OM" \
               --endpoint-url "$R2_ENDPOINT" >/dev/null
           fi
+          echo "aggregate upserted to public.clicks_bot_daily: groups=$(($(wc -l < "$AGG") - 1)) clicks=$AGG_SUM; CSV at clicks-bot-archive-ongoing/${RT_STAMP}/botclass-daily.csv"
+          # PASS 2 — deletes (archives verified, aggregate already written)
+          DELETED_SUM=0; MISSING_SUM=0
+          for CLASS in "${SELECTED[@]}"; do
+            IFS=, read -r EXPORTED BASELINE_TS RCOUNT < export/purge-tmp/${CLASS}.meta
+            WHERE="${PRED[$CLASS]} AND $NOTHOLD"
+            echo "class=$CLASS baseline=$EXPORTED rows — deleting by exported id"
+            DELETED=0
+            for CHUNKFILE in $(split -l 10000 export/purge-tmp/${CLASS}.ids export/purge-tmp/${CLASS}.chunk_); do
+              IDS=$(sed "s/^/'/; s/\$/'/" "$CHUNKFILE" | paste -sd, -)
+              DEL=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
+                -c "WITH d AS (DELETE FROM zapply_analytics_clicks WHERE id = ANY(ARRAY[$IDS]::uuid[]) AND created_at <= '$BASELINE_TS' AND $NOTHOLD RETURNING 1) SELECT count(*) FROM d")
+              DELETED=$((DELETED + DEL))
+              rm -f "$CHUNKFILE"
+            done
+            echo "  class=$CLASS baseline ids deleted=$DELETED already_missing=$((EXPORTED - DELETED))"
+            RDEL=0; REXP=0
+            if [ "$RCOUNT" -gt 0 ]; then
+              RDEL=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
+                -c "WITH d AS (DELETE FROM zapply_analytics_clicks WHERE $WHERE AND created_at > '$BASELINE_TS' AND created_at <= '$RT_TS' RETURNING 1) SELECT count(*) FROM d")
+              if [ "$RDEL" -ne "$RCOUNT" ]; then
+                echo "RECONCILE FAILED for $CLASS regrowth: deleted=$RDEL archived=$RCOUNT"; exit 1
+              fi
+              echo "  class=$CLASS regrowth deleted=$RDEL"
+            fi
+            REXP=$(awk -F, -v c="$CLASS" '$1==c{print $3; exit}' "$OM")
+            if [ -z "$REXP" ]; then REXP=0; fi
+            RESIDUAL=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
+              -c "SELECT count(*) FROM zapply_analytics_clicks WHERE $WHERE")
+            echo "$CLASS,$EXPORTED,$DELETED,$((EXPORTED - DELETED)),$REXP,$RDEL,$RESIDUAL" >> export/reconcile.csv
+            DELETED_SUM=$((DELETED_SUM + DELETED + RDEL))
+            MISSING_SUM=$((MISSING_SUM + EXPORTED - DELETED))
+            rm -f export/purge-tmp/${CLASS}.csv export/purge-tmp/${CLASS}.ids export/purge-tmp/${CLASS}.meta
+          done
           rmdir export/purge-tmp 2>/dev/null || true
+          if [ "$AGG_SUM" -ne "$((DELETED_SUM + MISSING_SUM))" ]; then
+            echo "AGGREGATE RECONCILE FAILED: agg clicks=$AGG_SUM vs deleted=$DELETED_SUM + already_missing=$MISSING_SUM"; exit 1
+          fi
           { echo "## Bot-class purge reconcile (baseline $STAMP, ongoing archive ${RT_STAMP})"
             cat export/reconcile.csv
+            echo "aggregate: sum of clicks_bot_daily clicks written before any delete = $AGG_SUM = deleted $DELETED_SUM + already_missing $MISSING_SUM (to the row; DAILY AGGREGATE one row per date, source, traffic_class)"
             echo "already_missing = archived ids already gone via the expired-class path (>90d); residual_after = rows matching class predicate post-purge (post-timestamp inserts only)"
           } > export/reconcile.txt
           cat export/reconcile.txt
