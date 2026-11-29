@@ -37,6 +37,13 @@
 # slice's upper bound is that export's own timestamp. Per-class reconcile counts are written
 # to the run summary. Adding a class at dispatch time requires no code change: pass its name
 # in bot_purge_classes (it must already exist in the baseline manifest).
+# bot_purge=rehearse: identical pass 1 against real data (manifest verification, regrowth
+# export+archive, clicks_bot_daily aggregate upsert, restore rehearsal, IN_PROGRESS marker),
+# then the delete pass is REPLACED by a printed rehearsal — the exact DELETE statement per
+# class and id-slice with its id count, the expected click-table count after it, and the
+# reconcile line it would be checked against. No DELETE is issued anywhere in the run (the
+# standing delete steps skip too), the marker is cleared, and the run ends with
+# "REHEARSAL COMPLETE: 0 rows deleted". Same dispatch gate as execute.
 
 name: Clicks Retention
 on:
@@ -56,12 +63,13 @@ on:
         default: "90"
         type: string
       bot_purge:
-        description: "off = never delete the new bot classes; execute = delete archived bot-purge classes by id (requires the baseline archive; ignored unless mode=execute)"
+        description: "off = never delete the new bot classes; rehearse = run pass 1 + print the exact delete statements, zero deletes (requires mode=execute); execute = delete archived bot-purge classes by id (requires the baseline archive; ignored unless mode=execute)"
         required: false
         default: "off"
         type: choice
         options:
           - off
+          - rehearse
           - execute
       bot_purge_classes:
         description: "Comma list of archived classes to purge when bot_purge=execute (selfdeclared is archived and available; add it here when approved)"
@@ -99,10 +107,10 @@ jobs:
         run: |
           [[ "$RETENTION_DAYS" =~ ^[0-9]+$ ]] || { echo "days must be numeric, got: $RETENTION_DAYS"; exit 1; }
           [[ "$MODE" == "dry_run" || "$MODE" == "execute" ]] || { echo "mode must be dry_run|execute"; exit 1; }
-          [[ "$BOT_PURGE" == "off" || "$BOT_PURGE" == "execute" ]] || { echo "bot_purge must be off|execute"; exit 1; }
-          if [ "$BOT_PURGE" = "execute" ]; then
-            # deletes of archived bot classes run ONLY from an explicit dispatch, never on push/schedule
-            [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$MODE" == "execute" ]] || { echo "bot_purge=execute requires a manual workflow_dispatch with mode=execute"; exit 1; }
+          [[ "$BOT_PURGE" == "off" || "$BOT_PURGE" == "rehearse" || "$BOT_PURGE" == "execute" ]] || { echo "bot_purge must be off|rehearse|execute"; exit 1; }
+          if [ "$BOT_PURGE" != "off" ]; then
+            # deletes of archived bot classes (and their rehearsal) run ONLY from an explicit dispatch, never on push/schedule
+            [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$MODE" == "execute" ]] || { echo "bot_purge=$BOT_PURGE requires a manual workflow_dispatch with mode=execute"; exit 1; }
           fi
           echo "mode=$MODE window=${RETENTION_DAYS}d bot_purge=$BOT_PURGE classes=[$PURGE_CLASSES]"
 
@@ -251,7 +259,8 @@ jobs:
       # DELETE of the new bot classes — ONLY on an explicit workflow_dispatch with
       # mode=execute + bot_purge=execute. Push/schedule NEVER reach this step. For each
       # selected class: verify the downloaded archive line count against the manifest,
-      # delete by exported primary-key ids (10k chunks) capped at the baseline export
+      # delete by exported primary-key ids (3k-id chunks: one statement is one argv
+      # element and Linux caps it at 128KB) capped at the baseline export
       # timestamp with the hold exclusions re-applied per statement, then archive the
       # post-baseline regrowth to the non-rotated clicks-bot-archive-ongoing/ prefix
       # BEFORE deleting it in one slice whose upper bound is that export's timestamp.
@@ -262,7 +271,10 @@ jobs:
       # aggregate clicks == deleted + already_missing. Per-class reconcile counts go to
       # the run summary. Rollback: re-import the archived CSV by uuid id, then ANALYZE.
       - name: Purge archived bot classes (dispatch only, id-based, archive-verified)
-        if: env.MODE == 'execute' && env.BOT_PURGE == 'execute' && github.event_name == 'workflow_dispatch'
+        # rehearse runs the identical step: pass 1 is shared; inside, bot_purge=rehearse
+        # replaces PASS 2 with a printed delete plan and issues no delete (see the block
+        # right after the IN_PROGRESS marker write).
+        if: env.MODE == 'execute' && (env.BOT_PURGE == 'execute' || env.BOT_PURGE == 'rehearse') && github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
           PSQL=/usr/lib/postgresql/17/bin/psql
@@ -445,6 +457,62 @@ jobs:
             --key "$MARKER_KEY" --body "export/in-progress-marker.txt" \
             --endpoint-url "$R2_ENDPOINT" >/dev/null
           echo "IN_PROGRESS marker written (run $GITHUB_RUN_ID, $RT_TS) — deletes may start"
+          # bot_purge=rehearse: pass 1 ran in full against real data. In place of PASS 2,
+          # print the exact DELETE statement per class and per 3k-id slice with its id
+          # count, the click-table count expected after it, and the reconcile line the
+          # execute pass would check it against — and issue NO delete. The count beside
+          # each baseline slice runs the statement's own WHERE (id ANY + baseline cap +
+          # holds) read-only, so it also measures ids already gone via the >90d path.
+          # Cost note: the per-class residual counts are the same full-predicate counts
+          # the execute pass runs post-delete; keep the class list small if the 90-min
+          # job ceiling is a concern. If this rehearsal dies here, the marker survives
+          # and the next dispatch refuses — same recovery runbook as a dead execute.
+          if [ "$BOT_PURGE" = "rehearse" ]; then
+            TABLE_NOW=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At -c "SELECT count(*) FROM zapply_analytics_clicks")
+            WDEL_SUM=0; WMISS_SUM=0; WREG_SUM=0
+            RECAP=export/rehearsal-summary.txt
+            echo "class,baseline_ids,would_delete,already_missing,regrowth_would_delete,expected_residual_after" > "$RECAP"
+            echo "REHEARSAL bot_purge=rehearse — pass 1 ran in full (archives manifest-verified, regrowth exported+archived, aggregate upserted to public.clicks_bot_daily, restore rehearsal passed, IN_PROGRESS marker written). PASS 2 is REPLACED by the plan below: nothing is deleted."
+            echo "click table rows now: $TABLE_NOW"
+            AFTER=$TABLE_NOW   # carried across classes: the deletes would run sequentially
+            for CLASS in "${SELECTED[@]}"; do
+              IFS=, read -r EXPORTED BASELINE_TS RCOUNT < export/purge-tmp/${CLASS}.meta
+              WHERE="${PRED[$CLASS]} AND $NOTHOLD"
+              WDEL=0; SLICE=0
+              echo "## class=$CLASS — baseline ids=$EXPORTED (exported_at=$BASELINE_TS), regrowth rows=$RCOUNT"
+              # split prints nothing to stdout — iterate the created files, not its output
+              # (the `$(split ...)` form never loops: caught by the rehearsal's own mock run).
+              # 3000 ids/statement: one statement = one argv element, Linux caps it at
+              # 131072 bytes (MAX_ARG_STRLEN) — the statements printed must be the ones
+              # pass 2 can actually exec (same chunking, same text).
+              split -l 3000 export/purge-tmp/${CLASS}.ids export/purge-tmp/${CLASS}.chunk_
+              for CHUNKFILE in export/purge-tmp/${CLASS}.chunk_*; do
+                SLICE=$((SLICE + 1))
+                K=$(grep -c . "$CHUNKFILE")
+                IDS=$(sed "s/^/'/; s/\$/'/" "$CHUNKFILE" | paste -sd, -)
+                W=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At -c "SELECT count(*) FROM zapply_analytics_clicks WHERE id = ANY(ARRAY[$IDS]::uuid[]) AND created_at <= '$BASELINE_TS' AND $NOTHOLD")
+                AFTER=$((AFTER - W)); WDEL=$((WDEL + W))
+                echo "-- slice $SLICE: $K ids, would delete $W (already gone via the >90d path: $((K - W))), click table expected after: $AFTER"
+                echo "WITH d AS (DELETE FROM zapply_analytics_clicks WHERE id = ANY(ARRAY[$IDS]::uuid[]) AND created_at <= '$BASELINE_TS' AND $NOTHOLD RETURNING 1) SELECT count(*) FROM d;"
+                rm -f "$CHUNKFILE"
+              done
+              if [ "$RCOUNT" -gt 0 ]; then
+                AFTER=$((AFTER - RCOUNT)); WREG_SUM=$((WREG_SUM + RCOUNT))
+                echo "-- regrowth delete (one slice; upper bound = this run's own export ts $RT_TS):"
+                echo "WITH d AS (DELETE FROM zapply_analytics_clicks WHERE $WHERE AND created_at > '$BASELINE_TS' AND created_at <= '$RT_TS' RETURNING 1) SELECT count(*) FROM d;  -- expect $RCOUNT; checked line: RECONCILE FAILED for $CLASS regrowth unless RDEL == RCOUNT"
+              fi
+              RESIDUAL=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At -c "SELECT count(*) FROM zapply_analytics_clicks WHERE $WHERE")
+              echo "-- reconcile row it would append: $CLASS,$EXPORTED,$WDEL,$((EXPORTED - WDEL)),$RCOUNT,$RCOUNT,$((RESIDUAL - WDEL - RCOUNT))  (columns: class,baseline_exported,baseline_deleted,already_missing,regrowth_exported,regrowth_deleted,residual_after)"
+              echo "$CLASS,$EXPORTED,$WDEL,$((EXPORTED - WDEL)),$RCOUNT,$((RESIDUAL - WDEL - RCOUNT))" >> "$RECAP"
+              WDEL_SUM=$((WDEL_SUM + WDEL)); WMISS_SUM=$((WMISS_SUM + EXPORTED - WDEL))
+              rm -f export/purge-tmp/${CLASS}.csv export/purge-tmp/${CLASS}.ids export/purge-tmp/${CLASS}.meta
+            done
+            echo "-- aggregate check it would run: AGGREGATE RECONCILE FAILED unless clicks_bot_daily clicks=$AGG_SUM == would_delete $((WDEL_SUM + WREG_SUM)) + already_missing $WMISS_SUM"
+            aws s3api delete-object --bucket "$R2_BUCKET_NAME" --key "$MARKER_KEY" --endpoint-url "$R2_ENDPOINT" >/dev/null
+            echo "IN_PROGRESS marker cleared — no deletes were issued; clicks_bot_daily keeps this run's upsert (groups=$(($(wc -l < "$AGG") - 1)), clicks=$AGG_SUM)"
+            echo "REHEARSAL COMPLETE: 0 rows deleted"
+            exit 0
+          fi
           # PASS 2 — deletes (archives verified, aggregate already written)
           DELETED_SUM=0; MISSING_SUM=0
           for CLASS in "${SELECTED[@]}"; do
@@ -452,7 +520,14 @@ jobs:
             WHERE="${PRED[$CLASS]} AND $NOTHOLD"
             echo "class=$CLASS baseline=$EXPORTED rows — deleting by exported id"
             DELETED=0
-            for CHUNKFILE in $(split -l 10000 export/purge-tmp/${CLASS}.ids export/purge-tmp/${CLASS}.chunk_); do
+            # split prints nothing to stdout — iterate the created files, not its output
+            # (the `$(split ...)` form never loops: found by the rehearse mock run 2026-11-29;
+            # a dispatch with the old form would silently delete no baseline ids).
+            # 3000 ids per statement: one statement is ONE argv element and Linux caps a
+            # single argument at 131072 bytes (MAX_ARG_STRLEN) — 10k ids ≈ 400KB hit
+            # E2BIG "Argument list too long" on every exec. 3000 ids ≈ 117KB, safe.
+            split -l 3000 export/purge-tmp/${CLASS}.ids export/purge-tmp/${CLASS}.chunk_
+            for CHUNKFILE in export/purge-tmp/${CLASS}.chunk_*; do
               IDS=$(sed "s/^/'/; s/\$/'/" "$CHUNKFILE" | paste -sd, -)
               DEL=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
                 -c "WITH d AS (DELETE FROM zapply_analytics_clicks WHERE id = ANY(ARRAY[$IDS]::uuid[]) AND created_at <= '$BASELINE_TS' AND $NOTHOLD RETURNING 1) SELECT count(*) FROM d")
@@ -553,8 +628,10 @@ jobs:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           AWS_DEFAULT_REGION: auto
 
+      # bot_purge=rehearse runs with mode=execute (same gate as execute) but must delete
+      # NOTHING anywhere in the run — the two standing delete steps below skip under it.
       - name: Purge tool/bot clicks (standing policy — exact UA prefixes only)
-        if: env.MODE == 'execute'
+        if: env.MODE == 'execute' && env.BOT_PURGE != 'rehearse'
         run: |
           BEFORE=$(/usr/lib/postgresql/17/bin/psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
             -c "SELECT count(*) FROM zapply_analytics_clicks WHERE user_agent LIKE ANY (ARRAY['Go-http-client/2.0%','SWE-Radar/1.0%','Yartchives/1.0%'])")
@@ -586,7 +663,7 @@ jobs:
 
       # Operator word 2026-10-23: "keep a few clicks each day from each source" - a record for each.
       - name: Delete expired rows, keeping 3 sample rows per source per day
-        if: env.MODE == 'execute'
+        if: env.MODE == 'execute' && env.BOT_PURGE != 'rehearse'
         run: |
           DELETED=$(/usr/lib/postgresql/17/bin/psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
             -c "WITH ranked AS (SELECT id, row_number() OVER (PARTITION BY source, date_trunc('day', created_at) ORDER BY id) rn FROM zapply_analytics_clicks WHERE created_at < now() - ($RETENTION_DAYS || ' days')::interval), d AS (DELETE FROM zapply_analytics_clicks c USING ranked r WHERE c.id = r.id AND r.rn > 3 RETURNING 1) SELECT count(*) FROM d")
@@ -608,7 +685,11 @@ jobs:
             if [ -f export/reconcile.txt ]; then
               cat export/reconcile.txt
             fi
-            if [ "$MODE" = "execute" ]; then
+            if [ -f export/rehearsal-summary.txt ]; then
+              echo "## Bot-purge rehearsal (zero deletes issued; statements printed in the purge step log)"
+              cat export/rehearsal-summary.txt
+              echo "- REHEARSAL COMPLETE: 0 rows deleted (clicks_bot_daily keeps the rehearsal's aggregate upsert; the standing delete steps were skipped)"
+            elif [ "$MODE" = "execute" ]; then
               echo "- DELETE executed (deleted/remaining counts in the delete step)."
             else
               echo "- DRY RUN — nothing deleted. Flip to mode=execute on operator word."
