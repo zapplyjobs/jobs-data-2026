@@ -28,6 +28,8 @@
 # uploaded LAST; later runs skip while any */manifest.csv exists under the prefix. Holds
 # (out-deadlink, curl, personal-job-tracker, career-engine) are excluded from every class.
 # Rollback contract: re-import a class file by uuid id (no sequence to fix), then ANALYZE.
+# The archive files carry CRLF data rows (LF header): strip trailing CRs first
+# (sed 's/\r$//' — a quoted CR inside a field must survive) or COPY rejects them.
 #
 # BOT-CLASS PURGE (delete): runs ONLY on an explicit workflow_dispatch with mode=execute +
 # bot_purge=execute — never on push or schedule. Deletes strictly by primary-key ids proven
@@ -204,7 +206,7 @@ jobs:
                 # count-parity gate: first chunk exported 49,999/50,824).
                 CHUNK=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At --csv \
                   -c "SELECT id, source, landing_page, referrer, user_agent, created_at FROM zapply_analytics_clicks WHERE $COND ORDER BY id LIMIT 50000")
-                read -r N FIRST_ID LAST_ID < <(printf '%s' "$CHUNK" | python3 -c 'import sys, csv; rows = list(csv.reader(sys.stdin)); csv.writer(open(sys.argv[1], "a", newline="")).writerows(rows); print(len(rows), rows[0][0] if rows else "-", rows[-1][0] if rows else "-")' "$CSV") || { echo "chunk parse failed for $CLASS"; exit 1; }
+                read -r N FIRST_ID LAST_ID < <(printf '%s' "$CHUNK" | python3 -c 'import sys, csv; rows = list(csv.reader(sys.stdin)); csv.writer(open(sys.argv[1], "a", newline=""), lineterminator="\n").writerows(rows); print(len(rows), rows[0][0] if rows else "-", rows[-1][0] if rows else "-")' "$CSV") || { echo "chunk parse failed for $CLASS"; exit 1; }
                 if [ "$N" -eq 0 ]; then break; fi
                 TOTAL=$((TOTAL + N))
                 if [ -z "$MIN_ID" ]; then MIN_ID="$FIRST_ID"; fi
@@ -355,21 +357,32 @@ jobs:
             # the count must equal the manifest. Proves the re-import path works before
             # any real delete depends on it.
             if [ "$REHEARSED" -eq 0 ]; then
+              # The archive files carry CRLF data rows (the exporter's csv.writer used its
+              # default \r\n line terminator; the header row is LF). psql COPY rejects a
+              # bare CR in unquoted data, so every archive loader strips TRAILING CRs
+              # first (a quoted CR inside a field must survive — hence sed, not tr -d).
+              # First seen live: the first rehearsal dispatch aborted here with "unquoted
+              # carriage return found in data" and 0 rows loaded.
+              sed 's/\r$//' export/purge-tmp/${CLASS}.csv > export/purge-tmp/${CLASS}.loaded.csv
               # psql -At -c with multiple statements still prints command tags
               # (BEGIN / CREATE TABLE / COPY n / count / ROLLBACK) — the bare-digit line
               # is the count; awk picks it (caught by AdversaryBotDelete delta check:
               # the raw capture broke the integer comparison in CI)
               REHEARSE_N=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
                 -c "BEGIN; CREATE TEMP TABLE rehearse_restore (id uuid, source text, landing_page text, referrer text, user_agent text, created_at timestamptz); COPY rehearse_restore FROM STDIN WITH (FORMAT csv, HEADER true); SELECT count(*) FROM rehearse_restore; ROLLBACK;" \
-                < export/purge-tmp/${CLASS}.csv | awk '/^[0-9]+$/{print; exit}')
-              if [ "$REHEARSE_N" -ne "$EXPORTED" ]; then
-                echo "RESTORE REHEARSAL FAILED for $CLASS: temp table loaded $REHEARSE_N rows, manifest says $EXPORTED — aborting before any delete"; exit 1
+                < export/purge-tmp/${CLASS}.loaded.csv | awk '/^[0-9]+$/{print; exit}')
+              rm -f export/purge-tmp/${CLASS}.loaded.csv
+              # An EMPTY capture (no bare-digit line at all) must also fail: a bare
+              # `[ "" -ne N ]` errors as an if-condition, never trips set -e, and would
+              # "pass" the rehearsal while having verified nothing.
+              if [ -z "$REHEARSE_N" ] || [ "$REHEARSE_N" -ne "$EXPORTED" ]; then
+                echo "RESTORE REHEARSAL FAILED for $CLASS: temp table loaded ${REHEARSE_N:-nothing}, manifest says $EXPORTED — aborting before any delete"; exit 1
               fi
               REHEARSED=1
               echo "restore rehearsal: $CLASS temp-table load = $REHEARSE_N rows == manifest $EXPORTED (transaction rolled back, production untouched)"
             fi
             tail -n +2 export/purge-tmp/${CLASS}.csv | cut -d, -f1 > export/purge-tmp/${CLASS}.ids
-            python3 -c 'import csv, sys, collections; c = collections.Counter((r[5][:10], r[1]) for i, r in enumerate(csv.reader(open(sys.argv[1]))) if i > 0); w = csv.writer(open(sys.argv[2], "w", newline="")); [w.writerow([d, s, sys.argv[3], n]) for (d, s), n in sorted(c.items())]' export/purge-tmp/${CLASS}.csv export/purge-tmp/agg_${CLASS}.csv "$CLASS"
+            python3 -c 'import csv, sys, collections; c = collections.Counter((r[5][:10], r[1]) for i, r in enumerate(csv.reader(open(sys.argv[1]))) if i > 0); w = csv.writer(open(sys.argv[2], "w", newline=""), lineterminator="\n"); [w.writerow([d, s, sys.argv[3], n]) for (d, s), n in sorted(c.items())]' export/purge-tmp/${CLASS}.csv export/purge-tmp/agg_${CLASS}.csv "$CLASS"
             BEXP_SUM=$((BEXP_SUM + EXPORTED))
             RCOUNT=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
               -c "SELECT count(*) FROM zapply_analytics_clicks WHERE $WHERE AND created_at > '$BASELINE_TS' AND created_at <= '$RT_TS'")
@@ -385,7 +398,7 @@ jobs:
                 # tuples-only CSV: no header row — never strip a "header" here
                 CHUNK=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At --csv \
                   -c "SELECT id, source, landing_page, referrer, user_agent, created_at FROM zapply_analytics_clicks WHERE $COND ORDER BY id LIMIT 10000")
-                read -r N FIRST_ID LAST_ID < <(printf '%s' "$CHUNK" | python3 -c 'import sys, csv; rows = list(csv.reader(sys.stdin)); csv.writer(open(sys.argv[1], "a", newline="")).writerows(rows); print(len(rows), rows[0][0] if rows else "-", rows[-1][0] if rows else "-")' "$RCSV") || { echo "regrowth chunk parse failed for $CLASS"; exit 1; }
+                read -r N FIRST_ID LAST_ID < <(printf '%s' "$CHUNK" | python3 -c 'import sys, csv; rows = list(csv.reader(sys.stdin)); csv.writer(open(sys.argv[1], "a", newline=""), lineterminator="\n").writerows(rows); print(len(rows), rows[0][0] if rows else "-", rows[-1][0] if rows else "-")' "$RCSV") || { echo "regrowth chunk parse failed for $CLASS"; exit 1; }
                 if [ "$N" -eq 0 ]; then break; fi
                 REXP=$((REXP + N))
                 if [ -z "$RMIN" ]; then RMIN="$FIRST_ID"; fi
@@ -395,7 +408,7 @@ jobs:
               if [ "$REXP" -ne "$RCOUNT" ]; then
                 echo "COUNT PARITY FAILED for $CLASS regrowth: exported=$REXP forecast=$RCOUNT — aborting before any delete"; exit 1
               fi
-              python3 -c 'import csv, sys, collections; c = collections.Counter((r[5][:10], r[1]) for i, r in enumerate(csv.reader(open(sys.argv[1]))) if i > 0); w = csv.writer(open(sys.argv[2], "w", newline="")); [w.writerow([d, s, sys.argv[3], n]) for (d, s), n in sorted(c.items())]' "$RCSV" export/purge-tmp/agg_R_${CLASS}.csv "$CLASS"
+              python3 -c 'import csv, sys, collections; c = collections.Counter((r[5][:10], r[1]) for i, r in enumerate(csv.reader(open(sys.argv[1]))) if i > 0); w = csv.writer(open(sys.argv[2], "w", newline=""), lineterminator="\n"); [w.writerow([d, s, sys.argv[3], n]) for (d, s), n in sorted(c.items())]' "$RCSV" export/purge-tmp/agg_R_${CLASS}.csv "$CLASS"
               gzip -f "$RCSV"
               aws s3api put-object --bucket "$R2_BUCKET_NAME" \
                 --key "clicks-bot-archive-ongoing/${RT_STAMP}/${CLASS}.csv.gz" --body "$RCSV.gz" \
