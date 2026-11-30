@@ -6,10 +6,11 @@
 # Pattern: jobs-retention.sh house pattern (export -> R2 -> delete -> reconcile); the R2 export
 # is the reconstruction source, so nothing is destroyed unarchived.
 #
-# FIRST-RUN GATE (purge policy 2026-09-06: first-ever execution of a NEW purge class needs the
-# operator word): lands workflow_dispatch-ONLY. The weekly cron line is pre-staged below,
-# commented. Operator go => uncomment the schedule block (that is the whole flip).
-# mode=dry_run exports + reports WITHOUT deleting — safe to run any time.
+# SCHEDULE (weekly Mondays 06:55Z): enabled 2026-10-19 on operator GO for the standing policy
+# steps. Operator word 2026-11-30 ("go-weekly") adds the bot-class purge to the same Monday
+# run: schedule events resolve bot_purge=execute over all six archived classes (selfdeclared
+# included) — see env below. Push and pull_request events still resolve bot_purge=off and
+# never purge. mode=dry_run dispatch exports + reports WITHOUT deleting — safe to run any time.
 #
 # BOT-TOOL PURGE (standing policy, operator word 2026-10-23 "clean bot clicks" + 2026-10-23
 # directive "why can't we clean bot clicks"): census that day found 3.02M rows of which ~53%
@@ -31,10 +32,18 @@
 # The archive files carry CRLF data rows (LF header): strip trailing CRs first
 # (sed 's/\r$//' — a quoted CR inside a field must survive) or COPY rejects them.
 #
-# BOT-CLASS PURGE (delete): runs ONLY on an explicit workflow_dispatch with mode=execute +
-# bot_purge=execute — never on push or schedule. Deletes strictly by primary-key ids proven
-# present in the baseline archive (manifest + downloaded line-count verified first), every
-# statement capped at the baseline export timestamp; post-baseline regrowth is archived to
+# BOT-CLASS PURGE (delete): runs on an explicit workflow_dispatch with mode=execute +
+# bot_purge=execute, and on the weekly Monday schedule (operator word 2026-11-30
+# "go-weekly"), where the env pins bot_purge=execute over the six archived classes.
+# Push and pull_request events NEVER reach it (bot_purge resolves to off there).
+# In the weekly run the purge step sits AFTER the standing deletes (UA-prefix classes,
+# >90d expired rows, per-day samples) and is followed by VACUUM (VERBOSE, ANALYZE):
+# mass deletes leave dead tuples and stale stats (the dashboard count query degrades
+# until then — run by hand after the 2026-11-30 live purges, now part of the run).
+# The vacuum runs even when the purge refuses or aborts (it is lossless); the run
+# itself still fails loudly. Deletes strictly by primary-key ids proven present in the
+# baseline archive (manifest + downloaded line-count verified first), every statement
+# capped at the baseline export timestamp; post-baseline regrowth is archived to
 # the non-rotated clicks-bot-archive-ongoing/ prefix BEFORE its delete slice, and the last
 # slice's upper bound is that export's own timestamp. Per-class reconcile counts are written
 # to the run summary. Adding a class at dispatch time requires no code change: pass its name
@@ -94,16 +103,23 @@ concurrency:
 jobs:
   retention:
     runs-on: ubuntu-latest
-    # 90 min: the one-time baseline export moves ~2.0M rows (true v2 archived total:
-    # 2,002,215 across the six classes) in primary-key slices inside month windows
-    # (first attempt: 60 min was consumed by the whole-table id-keyset walk — fixed by
-    # the window bound; routine weekly runs stay well inside this).
-    timeout-minutes: 90
+    # 120 min: the one-time baseline export moves ~2.0M rows in primary-key slices inside
+    # month windows (first attempt: 60 min was consumed by the whole-table id-keyset walk —
+    # fixed by the window bound), and since 2026-11-30 the weekly Monday run adds the
+    # six-class purge (pass 1 archive verification + ~700 3k-id delete statements across the
+    # classes, selfdeclared the largest) plus a closing VACUUM (VERBOSE, ANALYZE) on top of
+    # the standing steps — 90 was measured tight for that stack, so the ceiling moves to 120.
+    timeout-minutes: 120
     env:
       RETENTION_DAYS: ${{ github.event.inputs.days || ((github.event_name == 'schedule' || github.event_name == 'push') && '90') || '180' }}
+      # Schedule resolution (operator word 2026-11-30 "go-weekly"): schedule events have no
+      # inputs, so the dispatch inputs fall through and the schedule branch applies —
+      # bot_purge=execute over all six archived classes. Push and pull_request events take
+      # the 'off' fallback; a manual dispatch always wins via its own inputs (off/rehearse/
+      # execute exactly as the operator chooses, default five classes).
       MODE: ${{ github.event.inputs.mode || ((github.event_name == 'schedule' || github.event_name == 'push') && 'execute') || 'dry_run' }}
-      BOT_PURGE: ${{ github.event.inputs.bot_purge || 'off' }}
-      PURGE_CLASSES: ${{ github.event.inputs.bot_purge_classes || 'null_ua,bare_mozilla,headless,malformed_chrome_ver,malformed_truncated' }}
+      BOT_PURGE: ${{ github.event.inputs.bot_purge || (github.event_name == 'schedule' && 'execute') || 'off' }}
+      PURGE_CLASSES: ${{ github.event.inputs.bot_purge_classes || (github.event_name == 'schedule' && 'null_ua,bare_mozilla,headless,malformed_chrome_ver,malformed_truncated,selfdeclared') || 'null_ua,bare_mozilla,headless,malformed_chrome_ver,malformed_truncated' }}
     steps:
       - name: Validate inputs
         run: |
@@ -111,8 +127,18 @@ jobs:
           [[ "$MODE" == "dry_run" || "$MODE" == "execute" ]] || { echo "mode must be dry_run|execute"; exit 1; }
           [[ "$BOT_PURGE" == "off" || "$BOT_PURGE" == "rehearse" || "$BOT_PURGE" == "execute" ]] || { echo "bot_purge must be off|rehearse|execute"; exit 1; }
           if [ "$BOT_PURGE" != "off" ]; then
-            # deletes of archived bot classes (and their rehearsal) run ONLY from an explicit dispatch, never on push/schedule
-            [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$MODE" == "execute" ]] || { echo "bot_purge=$BOT_PURGE requires a manual workflow_dispatch with mode=execute"; exit 1; }
+            # deletes of archived bot classes (and their rehearsal) run ONLY from an explicit
+            # dispatch, or from the weekly Monday cron (operator word 2026-11-30: the schedule
+            # itself is the standing weekly word). Push and pull_request never purge.
+            case "$GITHUB_EVENT_NAME" in
+              workflow_dispatch)
+                [[ "$MODE" == "execute" ]] || { echo "bot_purge=$BOT_PURGE requires a manual workflow_dispatch with mode=execute"; exit 1; } ;;
+              schedule)
+                [[ "$MODE" == "execute" ]] || { echo "schedule must run in mode=execute"; exit 1; }
+                [[ ",$PURGE_CLASSES," == *",selfdeclared,"* ]] || { echo "schedule must purge all six archived classes (selfdeclared included)"; exit 1; } ;;
+              *)
+                echo "bot_purge=$BOT_PURGE requires a manual workflow_dispatch with mode=execute (event $GITHUB_EVENT_NAME never purges)"; exit 1 ;;
+            esac
           fi
           echo "mode=$MODE window=${RETENTION_DAYS}d bot_purge=$BOT_PURGE classes=[$PURGE_CLASSES]"
 
@@ -258,8 +284,129 @@ jobs:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           AWS_DEFAULT_REGION: auto
 
-      # DELETE of the new bot classes — ONLY on an explicit workflow_dispatch with
-      # mode=execute + bot_purge=execute. Push/schedule NEVER reach this step. For each
+      - name: Report expired class
+        run: |
+          /usr/lib/postgresql/17/bin/psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
+            -c "SELECT count(*), COALESCE(min(created_at)::date::text,'-'), COALESCE(max(created_at)::date::text,'-') FROM zapply_analytics_clicks WHERE created_at < now() - ($RETENTION_DAYS || ' days')::interval" \
+          | while IFS='|' read -r ROWS OLDEST NEWEST; do
+              echo "expired class: rows=$ROWS oldest=$OLDEST newest=$NEWEST (cutoff = now() - ${RETENTION_DAYS}d)"
+            done
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+
+      - name: Export expired class to R2 (reconstruction source — runs before any delete)
+        run: |
+          DAY=$(date -u +%F)
+          mkdir -p export
+          /usr/lib/postgresql/17/bin/psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 \
+            -c "\copy (SELECT id, source, landing_page, referrer, user_agent, created_at FROM zapply_analytics_clicks WHERE created_at < now() - ($RETENTION_DAYS || ' days')::interval ORDER BY created_at) TO 'export/clicks-expired-${RETENTION_DAYS}d.csv' WITH (FORMAT csv, HEADER true)"
+          wc -l export/*.csv
+          aws s3api put-object --bucket "$R2_BUCKET_NAME" \
+            --key "clicks-retention/${DAY}/clicks-expired-${RETENTION_DAYS}d.csv" \
+            --body "export/clicks-expired-${RETENTION_DAYS}d.csv" \
+            --endpoint-url "$R2_ENDPOINT"
+          echo "exported -> clicks-retention/${DAY}/clicks-expired-${RETENTION_DAYS}d.csv"
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_DEFAULT_REGION: auto
+
+      - name: Rotate export files (keep 3 most recent day-folders)
+        run: |
+          CUTOFF=$(date -u -d "-3 days" +%F)
+          aws s3api list-objects-v2 --bucket "$R2_BUCKET_NAME" --prefix "clicks-retention/" \
+            --query "Contents[?length(Key)>=14].Key" --output text \
+          | while read -r KEY; do
+              DAY=$(echo "$KEY" | cut -d/ -f2)
+              if [[ "$DAY" < "$CUTOFF" ]]; then
+                echo "deleting old export $KEY (older than $CUTOFF)"
+                aws s3api delete-object --bucket "$R2_BUCKET_NAME" --key "$KEY" --endpoint-url "$R2_ENDPOINT"
+              fi
+            done
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_DEFAULT_REGION: auto
+
+      # bot_purge=rehearse runs with mode=execute (same gate as execute) but must delete
+      # NOTHING anywhere in the run — these standing delete steps skip under it.
+      - name: Purge tool/bot clicks (standing policy — exact UA prefixes only)
+        if: env.MODE == 'execute' && env.BOT_PURGE != 'rehearse'
+        run: |
+          set -euo pipefail
+          PSQL=/usr/lib/postgresql/17/bin/psql
+          # Retry wrapper — the pooler occasionally terminates statements (see baseline step).
+          psqlq() {
+            local N=0
+            until OUT=$($PSQL "$@"); do
+              N=$((N + 1))
+              if [ "$N" -ge 3 ]; then echo "psql failed after 3 attempts" >&2; return 1; fi
+              echo "psql attempt $N failed — retrying in 15s"
+              sleep 15
+            done
+            printf '%s' "$OUT"
+          }
+          BEFORE=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
+            -c "SELECT count(*) FROM zapply_analytics_clicks WHERE user_agent LIKE ANY (ARRAY['Go-http-client/2.0%','SWE-Radar/1.0%','Yartchives/1.0%'])")
+          echo "bot class rows before purge: $BEFORE"
+          TOTAL=0
+          for SLICE in "2000-01-01|2026-08-01" "2026-08-01|2026-09-01" "2026-09-01|2026-10-01" "2026-10-01|2026-10-15" "2026-10-15|2026-10-22" "2026-10-22|2999-01-01"; do
+            FROM="${SLICE%%|*}"; TO="${SLICE##*|}"
+            # One whole-slice DELETE blew the pooler's 10-minute statement_timeout on the
+            # first slice (five months of Go-http-client in one statement, 2026-11-29).
+            # Each statement is now bounded to 3,000 ids — select victims first, delete by
+            # id — the same chunk size and shape the bot-class purge uses, so per-statement
+            # runtime stays in seconds however large a slice has grown. Slice and total
+            # counts keep their meaning (per-slice deleted = rows removed from the window).
+            SLICE_DEL=0
+            while : ; do
+              DEL=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
+                -c "WITH v AS (SELECT id FROM zapply_analytics_clicks WHERE created_at >= '$FROM' AND created_at < '$TO' AND (user_agent LIKE 'Go-http-client/2.0%' OR user_agent LIKE 'SWE-Radar/1.0%' OR user_agent LIKE 'Yartchives/1.0%') LIMIT 3000), d AS (DELETE FROM zapply_analytics_clicks c USING v WHERE c.id = v.id RETURNING 1) SELECT count(*) FROM d")
+              SLICE_DEL=$((SLICE_DEL + DEL))
+              if [ "$DEL" -eq 0 ]; then break; fi
+            done
+            echo "slice $FROM..$TO deleted=$SLICE_DEL"
+            TOTAL=$((TOTAL + SLICE_DEL))
+          done
+          echo "bot purge total deleted=$TOTAL (of $BEFORE)"
+          echo "botpurge=$TOTAL" >> "$GITHUB_OUTPUT" || true
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+
+      # Scrutiny fix 2026-10-23: transient copy needs ~1.3GB free disk — NOT free on a routine
+      # policy edit. Run ONLY on an explicit [reclaim] sentinel in the push commit message.
+      - name: One-time space reclaim (push carrying [reclaim] in the commit message only)
+        if: github.event_name == 'push' && contains(github.event.head_commit.message, '[reclaim]')
+        run: |
+          /usr/lib/postgresql/17/bin/psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 \
+            -c "VACUUM (FULL, ANALYZE) zapply_analytics_clicks"
+          /usr/lib/postgresql/17/bin/psql "$SUPABASE_DB_URL" -At \
+            -c "SELECT pg_size_pretty(pg_total_relation_size('zapply_analytics_clicks'))"
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+
+      # Operator word 2026-10-23: "keep a few clicks each day from each source" - a record for each.
+      - name: Delete expired rows, keeping 3 sample rows per source per day
+        if: env.MODE == 'execute' && env.BOT_PURGE != 'rehearse'
+        run: |
+          DELETED=$(/usr/lib/postgresql/17/bin/psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
+            -c "WITH ranked AS (SELECT id, row_number() OVER (PARTITION BY source, date_trunc('day', created_at) ORDER BY id) rn FROM zapply_analytics_clicks WHERE created_at < now() - ($RETENTION_DAYS || ' days')::interval), d AS (DELETE FROM zapply_analytics_clicks c USING ranked r WHERE c.id = r.id AND r.rn > 3 RETURNING 1) SELECT count(*) FROM d")
+          REMAINING=$(/usr/lib/postgresql/17/bin/psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
+            -c "SELECT count(*) FROM zapply_analytics_clicks")
+          echo "deleted=${DELETED} remaining=${REMAINING} (expired rows beyond 3 per source per day removed; samples stay forever)"
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+
+      # DELETE of the new bot classes — an explicit workflow_dispatch with mode=execute +
+      # bot_purge=execute, or the weekly Monday schedule (operator word 2026-11-30
+      # "go-weekly": schedule events resolve bot_purge=execute over all six archived
+      # classes, selfdeclared included). Push and pull_request NEVER reach this step.
+      # It runs AFTER the standing deletes; VACUUM (VERBOSE, ANALYZE) follows it. For each
       # selected class: verify the downloaded archive line count against the manifest,
       # delete by exported primary-key ids (3k-id chunks: one statement is one argv
       # element and Linux caps it at 128KB) capped at the baseline export
@@ -272,11 +419,11 @@ jobs:
       # next to the ongoing archive manifest; a reconcile line in the run summary proves
       # aggregate clicks == deleted + already_missing. Per-class reconcile counts go to
       # the run summary. Rollback: re-import the archived CSV by uuid id, then ANALYZE.
-      - name: Purge archived bot classes (dispatch only, id-based, archive-verified)
+      - name: Purge archived bot classes (weekly schedule + dispatch, id-based, archive-verified)
         # rehearse runs the identical step: pass 1 is shared; inside, bot_purge=rehearse
         # replaces PASS 2 with a printed delete plan and issues no delete (see the block
         # right after the IN_PROGRESS marker write).
-        if: env.MODE == 'execute' && (env.BOT_PURGE == 'execute' || env.BOT_PURGE == 'rehearse') && github.event_name == 'workflow_dispatch'
+        if: env.MODE == 'execute' && (env.BOT_PURGE == 'execute' || env.BOT_PURGE == 'rehearse') && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
         run: |
           set -euo pipefail
           PSQL=/usr/lib/postgresql/17/bin/psql
@@ -618,97 +765,43 @@ jobs:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           AWS_DEFAULT_REGION: auto
 
-      - name: Report expired class
+      # Post-purge planner health: mass deletes leave dead tuples and stale stats — the
+      # dashboard count query degrades until VACUUM ANALYZE (run by hand after every
+      # 2026-11-30 purge; now part of the run). Lossless: reclaims dead tuples and
+      # refreshes planner stats, touches no row content. Runs after EVERY scheduled run —
+      # including when the purge refuses under a dead run's marker or aborts (the run
+      # itself still fails loudly) — and after every execute purge dispatch. Push,
+      # dry_run and rehearse runs skip it.
+      - name: Vacuum click table (post-purge planner health)
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || (env.MODE == 'execute' && env.BOT_PURGE == 'execute' && github.event_name == 'workflow_dispatch')) }}
         run: |
-          /usr/lib/postgresql/17/bin/psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
-            -c "SELECT count(*), COALESCE(min(created_at)::date::text,'-'), COALESCE(max(created_at)::date::text,'-') FROM zapply_analytics_clicks WHERE created_at < now() - ($RETENTION_DAYS || ' days')::interval" \
-          | while IFS='|' read -r ROWS OLDEST NEWEST; do
-              echo "expired class: rows=$ROWS oldest=$OLDEST newest=$NEWEST (cutoff = now() - ${RETENTION_DAYS}d)"
+          set -euo pipefail
+          PSQL=/usr/lib/postgresql/17/bin/psql
+          # Retry wrapper — same as the other steps (transient pooler terminations).
+          psqlq() {
+            local N=0
+            until OUT=$($PSQL "$@"); do
+              N=$((N + 1))
+              if [ "$N" -ge 3 ]; then echo "psql failed after 3 attempts" >&2; return 1; fi
+              echo "psql attempt $N failed — retrying in 15s"
+              sleep 15
             done
-        env:
-          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
-
-      - name: Export expired class to R2 (reconstruction source — runs before any delete)
-        run: |
-          DAY=$(date -u +%F)
+            printf '%s' "$OUT"
+          }
           mkdir -p export
-          /usr/lib/postgresql/17/bin/psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 \
-            -c "\copy (SELECT id, source, landing_page, referrer, user_agent, created_at FROM zapply_analytics_clicks WHERE created_at < now() - ($RETENTION_DAYS || ' days')::interval ORDER BY created_at) TO 'export/clicks-expired-${RETENTION_DAYS}d.csv' WITH (FORMAT csv, HEADER true)"
-          wc -l export/*.csv
-          aws s3api put-object --bucket "$R2_BUCKET_NAME" \
-            --key "clicks-retention/${DAY}/clicks-expired-${RETENTION_DAYS}d.csv" \
-            --body "export/clicks-expired-${RETENTION_DAYS}d.csv" \
-            --endpoint-url "$R2_ENDPOINT"
-          echo "exported -> clicks-retention/${DAY}/clicks-expired-${RETENTION_DAYS}d.csv"
-        env:
-          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          AWS_DEFAULT_REGION: auto
-
-      - name: Rotate export files (keep 3 most recent day-folders)
-        run: |
-          CUTOFF=$(date -u -d "-3 days" +%F)
-          aws s3api list-objects-v2 --bucket "$R2_BUCKET_NAME" --prefix "clicks-retention/" \
-            --query "Contents[?length(Key)>=14].Key" --output text \
-          | while read -r KEY; do
-              DAY=$(echo "$KEY" | cut -d/ -f2)
-              if [[ "$DAY" < "$CUTOFF" ]]; then
-                echo "deleting old export $KEY (older than $CUTOFF)"
-                aws s3api delete-object --bucket "$R2_BUCKET_NAME" --key "$KEY" --endpoint-url "$R2_ENDPOINT"
-              fi
-            done
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          AWS_DEFAULT_REGION: auto
-
-      # bot_purge=rehearse runs with mode=execute (same gate as execute) but must delete
-      # NOTHING anywhere in the run — the two standing delete steps below skip under it.
-      - name: Purge tool/bot clicks (standing policy — exact UA prefixes only)
-        if: env.MODE == 'execute' && env.BOT_PURGE != 'rehearse'
-        run: |
-          BEFORE=$(/usr/lib/postgresql/17/bin/psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
-            -c "SELECT count(*) FROM zapply_analytics_clicks WHERE user_agent LIKE ANY (ARRAY['Go-http-client/2.0%','SWE-Radar/1.0%','Yartchives/1.0%'])")
-          echo "bot class rows before purge: $BEFORE"
-          TOTAL=0
-          for SLICE in "2000-01-01|2026-08-01" "2026-08-01|2026-09-01" "2026-09-01|2026-10-01" "2026-10-01|2026-10-15" "2026-10-15|2026-10-22" "2026-10-22|2999-01-01"; do
-            FROM="${SLICE%%|*}"; TO="${SLICE##*|}"
-            DEL=$(/usr/lib/postgresql/17/bin/psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
-              -c "WITH d AS (DELETE FROM zapply_analytics_clicks WHERE created_at >= '$FROM' AND created_at < '$TO' AND (user_agent LIKE 'Go-http-client/2.0%' OR user_agent LIKE 'SWE-Radar/1.0%' OR user_agent LIKE 'Yartchives/1.0%') RETURNING 1) SELECT count(*) FROM d")
-            echo "slice $FROM..$TO deleted=$DEL"
-            TOTAL=$((TOTAL + DEL))
-          done
-          echo "bot purge total deleted=$TOTAL (of $BEFORE)"
-          echo "botpurge=$TOTAL" >> "$GITHUB_OUTPUT" || true
-        env:
-          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
-
-      # Scrutiny fix 2026-10-23: transient copy needs ~1.3GB free disk — NOT free on a routine
-      # policy edit. Run ONLY on an explicit [reclaim] sentinel in the push commit message.
-      - name: One-time space reclaim (push carrying [reclaim] in the commit message only)
-        if: github.event_name == 'push' && contains(github.event.head_commit.message, '[reclaim]')
-        run: |
-          /usr/lib/postgresql/17/bin/psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 \
-            -c "VACUUM (FULL, ANALYZE) zapply_analytics_clicks"
-          /usr/lib/postgresql/17/bin/psql "$SUPABASE_DB_URL" -At \
-            -c "SELECT pg_size_pretty(pg_total_relation_size('zapply_analytics_clicks'))"
-        env:
-          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
-
-      # Operator word 2026-10-23: "keep a few clicks each day from each source" - a record for each.
-      - name: Delete expired rows, keeping 3 sample rows per source per day
-        if: env.MODE == 'execute' && env.BOT_PURGE != 'rehearse'
-        run: |
-          DELETED=$(/usr/lib/postgresql/17/bin/psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
-            -c "WITH ranked AS (SELECT id, row_number() OVER (PARTITION BY source, date_trunc('day', created_at) ORDER BY id) rn FROM zapply_analytics_clicks WHERE created_at < now() - ($RETENTION_DAYS || ' days')::interval), d AS (DELETE FROM zapply_analytics_clicks c USING ranked r WHERE c.id = r.id AND r.rn > 3 RETURNING 1) SELECT count(*) FROM d")
-          REMAINING=$(/usr/lib/postgresql/17/bin/psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
-            -c "SELECT count(*) FROM zapply_analytics_clicks")
-          echo "deleted=${DELETED} remaining=${REMAINING} (expired rows beyond 3 per source per day removed; samples stay forever)"
+          SZ_BEFORE=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
+            -c "SELECT pg_size_pretty(pg_total_relation_size('public.zapply_analytics_clicks'))")
+          echo "vacuum start — table size before: $SZ_BEFORE"
+          # VACUUM cannot run inside a transaction — a bare psql -c autocommits. VERBOSE
+          # output lands in the step log as INFO notices; the compact result line goes to
+          # export/vacuum.txt for the Summary step (what the lead reads on Monday).
+          psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -c "VACUUM (VERBOSE, ANALYZE) public.zapply_analytics_clicks"
+          SZ_AFTER=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
+            -c "SELECT pg_size_pretty(pg_total_relation_size('public.zapply_analytics_clicks'))")
+          {
+            echo "- VACUUM (VERBOSE, ANALYZE) public.zapply_analytics_clicks: done — size before=${SZ_BEFORE}, after=${SZ_AFTER}; planner stats refreshed"
+          } > export/vacuum.txt
+          cat export/vacuum.txt
         env:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
 
@@ -733,4 +826,31 @@ jobs:
             else
               echo "- DRY RUN — nothing deleted. Flip to mode=execute on operator word."
             fi
+            if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+              # Monday report — what the lead reads: per-class reconcile above, then the
+              # weekly marker + vacuum line. The marker state is re-checked here so a
+              # refused or aborted purge is visible even when the purge step failed
+              # (a marker-READ failure reads as no-marker, same convention as the
+              # purge-step guard at the top of that step).
+              mkdir -p export
+              if aws s3api get-object --bucket "$R2_BUCKET_NAME" \
+                --key "clicks-bot-archive-ongoing/IN_PROGRESS" export/in-progress-summary-check.txt \
+                --endpoint-url "$R2_ENDPOINT" >/dev/null 2>&1; then
+                echo "## Weekly schedule run — IN_PROGRESS marker STANDING: the purge started and never completed; the next scheduled run will refuse to delete until it is reconciled and the marker removed. Marker contents:"
+                cat export/in-progress-summary-check.txt
+              else
+                echo "## Weekly schedule run — IN_PROGRESS marker cleared (no purge in flight)"
+              fi
+              if [ -f export/vacuum.txt ]; then
+                cat export/vacuum.txt
+              else
+                echo "- VACUUM: did not run this run"
+              fi
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_DEFAULT_REGION: auto
