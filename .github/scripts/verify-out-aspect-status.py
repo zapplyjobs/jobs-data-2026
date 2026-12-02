@@ -571,6 +571,9 @@ def c_liveness_canary():
     watch_days = [d for d, v in sorted(hc_by_day.items()) if v < TH["hc_floor"]]
     run_n, run_ends = _hc_watch_run(watch_days, now_d)
     consec = run_n >= 2
+    # When the run ends yesterday the clause must say WHY today is not in the run: a day-last
+    # reading in band, or no healthcare reading at all today (README read failed -> no key).
+    today_measured = now_d.isoformat() in hc_by_day
     _RIDER_STATE["liveness_canary"] = {
         "generated_at": NOW.isoformat(),
         "scores": {k: round(v, 4) for k, v in scores.items()},
@@ -585,7 +588,9 @@ def c_liveness_canary():
     }
     if consec:
         ev += (f" | hc-floor watch FIRED ({run_n} consecutive days < {TH['hc_floor']}"
-               + ("; chain ended yesterday, today's last reading in band" if run_ends == "yesterday" else "")
+               + ("" if run_ends == "today" else
+                  "; chain ended yesterday, today's last reading in band" if today_measured else
+                  "; chain ended yesterday, today unmeasured")
                + f"; class {TH['escalation_class']}: session adjudication, not a page)")
     if zombies:
         ev += (f" | zombie side-car candidates {len(zombies)} (DB-active + rendered + scan-dead; "

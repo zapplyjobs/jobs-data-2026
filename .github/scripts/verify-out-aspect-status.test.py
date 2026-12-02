@@ -564,10 +564,13 @@ class HcFloorChainTest(unittest.TestCase):
     def hist(self, *pairs):
         return [{"ts": f"{d}T13:02:00+00:00", "healthcare_readme": v} for d, v in pairs]
 
-    def reading(self, history, today_hc_live, now):
+    def reading(self, history, today_hc_live, now, today_hc_fail=False):
         """One liveness_canary reading: 20-row READMEs for ngj + healthcare, a 60-row sjd
-        artifact, every id DB-live except (20 - today_hc_live) of the healthcare rows."""
+        artifact, every id DB-live except (20 - today_hc_live) of the healthcare rows;
+        today_hc_fail makes the healthcare README read fail (today then has no reading)."""
         def fake_fetch(url, timeout=60):
+            if today_hc_fail and "Healthcare" in url:
+                raise RuntimeError("read failed")
             prefix = "hc" if "Healthcare" in url else "ngj"
             return "\n".join(f'<a href="https://zapply.jobs/l/d/{prefix}{i}">' for i in range(20))
         hc_ids = [f"hc{i}" for i in range(20)]
@@ -627,6 +630,17 @@ class HcFloorChainTest(unittest.TestCase):
         watch, ev = self.reading(hist, today_hc_live=20, now=self.NOW_1203)
         self.assertFalse(watch["fired"])
         self.assertNotIn("hc-floor watch FIRED", ev)
+
+    def test_chain_ending_yesterday_with_today_unmeasured_fires_and_says_so(self):
+        """Today's healthcare README read failed: today has no day-last value, so the run ends
+        yesterday; the watch fires (chain outstanding, today unknown) and must not claim today
+        is in band."""
+        hist = self.hist(("2026-11-29", 0.7778), ("2026-11-30", 0.6316), ("2026-12-01", 0.70))
+        watch, ev = self.reading(hist, today_hc_live=20, now=self.NOW_1304, today_hc_fail=True)
+        self.assertTrue(watch["fired"])
+        self.assertEqual(watch["below_days"], ["2026-11-30", "2026-12-01"])
+        self.assertIn("hc-floor watch FIRED (2 consecutive days < 0.7368; chain ended yesterday, today unmeasured", ev)
+        self.assertNotIn("in band", ev)
 
     def test_today_and_yesterday_in_band_does_not_fire(self):
         hist = self.hist(("2026-11-29", 0.7778), ("2026-11-30", 0.6316), ("2026-12-01", 0.80))
