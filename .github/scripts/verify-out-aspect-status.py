@@ -442,6 +442,20 @@ def _consec_days(day_list, ref):
         cur = (datetime.date.fromisoformat(cur) - datetime.timedelta(days=1)).isoformat()
     return n
 
+def _hc_watch_run(day_list, ref):
+    """The below-floor run the hc-floor watch judges (OUT D183). With day_rule=last, one
+    in-band reading at the end of today drops today from the set, and _consec_days - which
+    counts only a run ENDING at ref - then returns 0 while yesterday's chain is still
+    outstanding (live 2026-12-02: fired=True at 12:04Z on [11-30, 12-01, 12-02]; fired=False
+    at 13:04Z with [11-30, 12-01] unchanged). The watch now judges the run ending today, or,
+    when today is in band, the run ending yesterday: an outstanding chain stays visible one
+    further day, then clears. Returns (run_length, ends) with ends in {"today", "yesterday"}."""
+    n = _consec_days(day_list, ref)
+    if n:
+        return n, "today"
+    ref_d = ref if isinstance(ref, datetime.date) else datetime.date.fromisoformat(str(ref)[:10])
+    return _consec_days(day_list, ref_d - datetime.timedelta(days=1)), "yesterday"
+
 def score_liveness(canary, lookup, th):
     """Pure scoring core (D163 re-anchor bundle, row OUT-CANARY-REANCHOR-BUILD-1; fixtures drive
     it workspace-side - this repo carries no test harness). Returns (reds, parts, scores, detail)
@@ -555,7 +569,8 @@ def c_liveness_canary():
             continue
         hc_by_day[h["ts"][:10]] = h["healthcare_readme"]  # day_rule=last reading of the day wins
     watch_days = [d for d, v in sorted(hc_by_day.items()) if v < TH["hc_floor"]]
-    consec = _consec_days(watch_days, now_d) >= 2
+    run_n, run_ends = _hc_watch_run(watch_days, now_d)
+    consec = run_n >= 2
     _RIDER_STATE["liveness_canary"] = {
         "generated_at": NOW.isoformat(),
         "scores": {k: round(v, 4) for k, v in scores.items()},
@@ -569,8 +584,9 @@ def c_liveness_canary():
         "history_baseline_reset": prev_hist == [],
     }
     if consec:
-        ev += (f" | hc-floor watch FIRED ({_consec_days(watch_days, now_d)} consecutive days "
-               f"< {TH['hc_floor']}; class {TH['escalation_class']}: session adjudication, not a page)")
+        ev += (f" | hc-floor watch FIRED ({run_n} consecutive days < {TH['hc_floor']}"
+               + ("; chain ended yesterday, today's last reading in band" if run_ends == "yesterday" else "")
+               + f"; class {TH['escalation_class']}: session adjudication, not a page)")
     if zombies:
         ev += (f" | zombie side-car candidates {len(zombies)} (DB-active + rendered + scan-dead; "
                f"class yellow: session adjudication, not a page)")
