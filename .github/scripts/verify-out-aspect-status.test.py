@@ -8,6 +8,9 @@ REDs, including on a frozen artifact and when the row fell out of the re-drawn 4
 parity stays instant RED; the leg-2 ceiling is never masked by a leg-1 sighting; the published
 id list caps at ids_cap while the re-test reads the uncapped set; malformed previous payloads
 never crash the check. Plus the discord timing-class owner label (evidence-only).
+Plus the hc-floor chain rule (OUT D183): the watch judges the below-floor run ending today, or
+ending yesterday when today's day-last reading is in band, so an outstanding chain stays
+visible one further day instead of clearing on one in-band reading.
 
 Hermetic by construction: the verifier's R2, Supabase, landing-API and proxy readers and its
 clock are replaced in-memory for every reading; no network, no R2, no environment variable is
@@ -544,6 +547,128 @@ class DiscordOwnerLabelTest(unittest.TestCase):
         self.assertEqual(status, "GREEN")
         self.assertNotIn("owner:", ev)
 
+
+class HcFloorChainTest(unittest.TestCase):
+    """OUT D183 hc-floor chain rule: the watch judges the below-floor run ending TODAY, or,
+    when today's day-last reading is in band, the run ending YESTERDAY. Before this, an
+    outstanding chain vanished the moment today came back in band (live 2026-12-02: 12:04Z
+    fired=True on [11-30, 12-01, 12-02]; 13:04Z fired=False with [11-30, 12-01] still below).
+    Hermetic: README fetch, R2, the Supabase lookup, the previous payload and the clock are
+    in-memory."""
+
+    NOW_1204 = datetime.datetime(2026, 12, 2, 12, 4, tzinfo=datetime.timezone.utc)
+    NOW_1304 = datetime.datetime(2026, 12, 2, 13, 4, tzinfo=datetime.timezone.utc)
+    NOW_1203 = datetime.datetime(2026, 12, 3, 13, 4, tzinfo=datetime.timezone.utc)
+    D = datetime.date
+
+    def hist(self, *pairs):
+        return [{"ts": f"{d}T13:02:00+00:00", "healthcare_readme": v} for d, v in pairs]
+
+    def reading(self, history, today_hc_live, now, today_hc_fail=False):
+        """One liveness_canary reading: 20-row READMEs for ngj + healthcare, a 60-row sjd
+        artifact, every id DB-live except (20 - today_hc_live) of the healthcare rows;
+        today_hc_fail makes the healthcare README read fail (today then has no reading)."""
+        def fake_fetch(url, timeout=60):
+            if today_hc_fail and "Healthcare" in url:
+                raise RuntimeError("read failed")
+            prefix = "hc" if "Healthcare" in url else "ngj"
+            return "\n".join(f'<a href="https://zapply.jobs/l/d/{prefix}{i}">' for i in range(20))
+        hc_ids = [f"hc{i}" for i in range(20)]
+
+        def fake_r2(key):
+            if key == "data/sjd-jobs.json":
+                return [{"id": f"s{i}"} for i in range(60)]
+            if key == "data/dead-links.json":
+                return {"dead_links": []}
+            return None
+
+        dead = set(hc_ids[today_hc_live:])
+
+        def fake_live(ids):
+            return {i: (i not in dead) for i in ids}
+
+        voas._fetch, voas._r2_json, voas._supabase_live = fake_fetch, fake_r2, fake_live
+        voas.proxy_json = lambda path: ({"rider_state": {"liveness_canary": {"history": history}}}
+                                       if path == "out-aspect-status.json" else None)
+        voas.NOW = now
+        voas._RIDER_STATE.clear()
+        status, ev, src = voas.c_liveness_canary()
+        watch = json.loads(json.dumps(voas._RIDER_STATE["liveness_canary"]["hc_floor_watch"]))
+        return watch, ev
+
+    # the run function, pure
+    def test_run_counts_from_today_when_today_is_below(self):
+        days = ["2026-11-30", "2026-12-01", "2026-12-02"]
+        self.assertEqual(voas._hc_watch_run(days, self.D(2026, 12, 2)), (3, "today"))
+
+    def test_run_counts_from_yesterday_when_today_is_in_band(self):
+        days = ["2026-11-30", "2026-12-01"]
+        self.assertEqual(voas._hc_watch_run(days, self.D(2026, 12, 2)), (2, "yesterday"))
+
+    def test_run_is_zero_when_today_and_yesterday_are_in_band(self):
+        self.assertEqual(voas._hc_watch_run(["2026-11-30"], self.D(2026, 12, 2)), (0, "yesterday"))
+        self.assertEqual(voas._hc_watch_run([], self.D(2026, 12, 2)), (0, "yesterday"))
+
+    def test_today_below_alone_is_one_day_not_a_chain(self):
+        self.assertEqual(voas._hc_watch_run(["2026-12-02"], self.D(2026, 12, 2)), (1, "today"))
+
+    def test_run_accepts_a_date_or_a_day_string_as_ref(self):
+        days = ["2026-11-30", "2026-12-01"]
+        self.assertEqual(voas._hc_watch_run(days, "2026-12-02"), (2, "yesterday"))
+        self.assertEqual(voas._hc_watch_run(days, self.D(2026, 12, 2)), (2, "yesterday"))
+
+    # the watch, through c_liveness_canary
+    def test_chain_ending_yesterday_still_fires(self):
+        hist = self.hist(("2026-11-29", 0.7778), ("2026-11-30", 0.6316), ("2026-12-01", 0.70))
+        watch, ev = self.reading(hist, today_hc_live=20, now=self.NOW_1304)
+        self.assertTrue(watch["fired"])
+        self.assertEqual(watch["below_days"], ["2026-11-30", "2026-12-01"])
+        self.assertIn("hc-floor watch FIRED (2 consecutive days < 0.7368; chain ended yesterday", ev)
+
+    def test_chain_ending_yesterday_clears_the_day_after(self):
+        hist = self.hist(("2026-11-30", 0.6316), ("2026-12-01", 0.70), ("2026-12-02", 0.7895))
+        watch, ev = self.reading(hist, today_hc_live=20, now=self.NOW_1203)
+        self.assertFalse(watch["fired"])
+        self.assertNotIn("hc-floor watch FIRED", ev)
+
+    def test_chain_ending_yesterday_with_today_unmeasured_fires_and_says_so(self):
+        """Today's healthcare README read failed: today has no day-last value, so the run ends
+        yesterday; the watch fires (chain outstanding, today unknown) and must not claim today
+        is in band."""
+        hist = self.hist(("2026-11-29", 0.7778), ("2026-11-30", 0.6316), ("2026-12-01", 0.70))
+        watch, ev = self.reading(hist, today_hc_live=20, now=self.NOW_1304, today_hc_fail=True)
+        self.assertTrue(watch["fired"])
+        self.assertEqual(watch["below_days"], ["2026-11-30", "2026-12-01"])
+        self.assertIn("hc-floor watch FIRED (2 consecutive days < 0.7368; chain ended yesterday, today unmeasured", ev)
+        self.assertNotIn("in band", ev)
+
+    def test_today_and_yesterday_in_band_does_not_fire(self):
+        hist = self.hist(("2026-11-29", 0.7778), ("2026-11-30", 0.6316), ("2026-12-01", 0.80))
+        watch, ev = self.reading(hist, today_hc_live=20, now=self.NOW_1304)
+        self.assertFalse(watch["fired"])
+        self.assertEqual(watch["below_days"], ["2026-11-30"])
+
+    def test_chain_ending_today_fires_as_before(self):
+        hist = self.hist(("2026-11-29", 0.7778), ("2026-11-30", 0.6316), ("2026-12-01", 0.70))
+        watch, ev = self.reading(hist, today_hc_live=10, now=self.NOW_1204)
+        self.assertTrue(watch["fired"])
+        self.assertEqual(watch["below_days"], ["2026-11-30", "2026-12-01", "2026-12-02"])
+        self.assertIn("hc-floor watch FIRED (3 consecutive days < 0.7368; class yellow", ev)
+        self.assertNotIn("chain ended yesterday", ev)
+
+    def test_live_incident_shape_stays_fired_across_the_intraday_flip(self):
+        """The 2026-12-02 shape: fired at 12:04Z (chain ends today), today in band at 13:04Z."""
+        hist = self.hist(("2026-11-29", 0.7778), ("2026-11-30", 0.6316), ("2026-12-01", 0.70))
+        first, _ = self.reading(hist, today_hc_live=13, now=self.NOW_1204)
+        later, ev = self.reading(hist, today_hc_live=20, now=self.NOW_1304)
+        self.assertTrue(first["fired"])
+        self.assertTrue(later["fired"], "an outstanding chain must not clear on one in-band reading")
+        self.assertIn("chain ended yesterday", ev)
+
+    def test_published_shape_keeps_its_field_names(self):
+        hist = self.hist(("2026-11-30", 0.6316), ("2026-12-01", 0.70))
+        watch, ev = self.reading(hist, today_hc_live=20, now=self.NOW_1304)
+        self.assertEqual(sorted(watch), ["below_days", "class", "fired", "floor"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
