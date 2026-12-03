@@ -1121,8 +1121,10 @@ def c_discord_conformance():
     # DEAD (post-linked verification artifact staleness; the DAILY cron artifact is IGNORED by
     # design - it is almost always >60m old and must not false-RED), ROUTE-ERR (receipt
     # channelId vs expected-channels, 6h stride; residual: pre-deletion wrong-channel moves are
-    # invisible at receipt level - filling verify-discord's verifyRouting stub is a dev-team
-    # relay, not an OUT build). Transient late events are budget noise (GH runner jitter);
+    # invisible at receipt level. verify-discord's verifyRouting stub is filled since
+    # OUT-DISCORD-VERIFIER-BLINDSPOT-1 leg b: its routingErrors count is Location state vs
+    # channel coverage, its degreeInvariant count is the degree line vs the poster sidecar).
+    # Transient late events are budget noise (GH runner jitter);
     # sustained silence pages. Self-heal: a late post downgrades MISS to late evidence.
     posts = _runs_full(f"{ORG}/jobs-data-2026", "post-to-discord.yml", _DISCORD["runs_post"])
     if not posts:
@@ -1174,11 +1176,19 @@ def c_discord_conformance():
     if isinstance(art, dict):
         cc = art.get("criticalIssuesCount") or {}
         reposts = cc.get("recentSameIdReposts") or 0
-        content_crit = sum(cc.get(k) or 0 for k in
-                           ("locationErrors", "injectionErrors", "routingErrors")) \
-                      + (1 if art.get("hasCriticalIssues") and not (reposts or cc.get("locationErrors")
-                         or cc.get("injectionErrors") or cc.get("routingErrors")) else 0)
+        # routingErrors = routing_state_mismatch, degreeInvariant = degree_invariant
+        # (OUT-DISCORD-VERIFIER-BLINDSPOT-1 leg b): counted by name, never via the fallback.
+        content_keys = ("locationErrors", "injectionErrors", "routingErrors", "degreeInvariant")
+        content_crit = sum(cc.get(k) or 0 for k in content_keys) \
+                      + (1 if art.get("hasCriticalIssues") and not (reposts or any(cc.get(k) for k in content_keys)) else 0)
         art_note = f"artifact {art.get('timestamp', '?')}"
+    # Degree invariant measurement state (OUT-DISCORD-VERIFIER-BLINDSPOT-1 leg b). 0 violations
+    # on an unreadable or partly unreadable sidecar is not a measurement: unmeasured is never green.
+    deg_side = None
+    if isinstance(art, dict):
+        deg_side = (((art.get("alarmClasses") or {}).get("degree_invariant") or {}).get("sidecar"))
+        if not isinstance(deg_side, dict):
+            deg_side = None
     verify_runs = _runs_full(f"{ORG}/jobs-data-2026", "verify-discord.yml", 10)
     linked = [r for r in verify_runs if r.get("event") == "workflow_run"]
     vdead = ""
@@ -1216,6 +1226,12 @@ def c_discord_conformance():
         reds.append(f"REPOST: {reposts} sameIdReposts")
     if content_crit:
         reds.append(f"CONTENT-CRITICAL: {content_crit}")
+    if isinstance(deg_side, dict):
+        if deg_side.get("source") == "unreachable":
+            ylows.append(f"degree invariant unmeasured: sidecar unreachable ({deg_side.get('reason', 'no reason')})")
+        elif (deg_side.get("failedFiles") or 0) > 0 or deg_side.get("measured") == "partial":
+            ylows.append(f"degree invariant partly measured: {deg_side.get('failedFiles')} of "
+                         f"{deg_side.get('files')} sidecar files unreadable")
     if "FAILED" in vdead or "stale" in vdead:
         reds.append(vdead)
     elif vdead:
