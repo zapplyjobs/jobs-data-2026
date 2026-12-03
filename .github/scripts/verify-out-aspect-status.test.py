@@ -547,6 +547,44 @@ class DiscordOwnerLabelTest(unittest.TestCase):
         self.assertEqual(status, "GREEN")
         self.assertNotIn("owner:", ev)
 
+class DiscordVerifierAlarmClassesTest(unittest.TestCase):
+    """OUT-DISCORD-VERIFIER-BLINDSPOT-1 leg (b): the verifier's two named alarm classes
+    (routingErrors = routing_state_mismatch, degreeInvariant = degree_invariant) must be
+    counted by name in CONTENT-CRITICAL, not ride the unnamed hasCriticalIssues fallback."""
+
+    def _run(self, critical_counts, has_critical):
+        posts = [dict(status="completed", conclusion="success",
+                      createdAt=f"2026-11-25T10:0{i}:30Z", updatedAt=f"2026-11-25T10:0{i}:40Z",
+                      event="schedule") for i in range(4)]
+        fetches = [dict(status="completed", conclusion="success", createdAt="2026-11-25T10:00:20Z",
+                        updatedAt="2026-11-25T10:00:45Z", event="schedule")]
+        art = {"timestamp": "2026-11-25T10:07:00Z", "criticalIssuesCount": critical_counts,
+               "hasCriticalIssues": has_critical}
+        voas._runs_full = lambda repo, workflow, limit, fields="status,conclusion,createdAt,updatedAt,event": {
+            ("zapplyjobs/jobs-data-2026", "post-to-discord.yml"): posts,
+            ("zapplyjobs/jobs-aggregator-private", "fetch-jobs.yml"): fetches,
+        }.get((repo, workflow), [])
+        voas._r2_json = lambda key: art if key == "data/discord-verification.json" else None
+        voas._supabase_metric = lambda key: None
+        voas.proxy_json = lambda path: None
+        voas.NOW = datetime.datetime(2026, 11, 25, 12, 0, tzinfo=datetime.timezone.utc)
+        return voas.c_discord_conformance()
+
+    def test_degree_invariant_violations_are_counted_by_name(self):
+        status, ev, _ = self._run({"degreeInvariant": 2, "routingErrors": 0}, True)
+        self.assertEqual(status, "RED")
+        self.assertIn("CONTENT-CRITICAL: 2", ev)
+
+    def test_routing_mismatches_are_counted_by_name(self):
+        status, ev, _ = self._run({"degreeInvariant": 0, "routingErrors": 3}, True)
+        self.assertEqual(status, "RED")
+        self.assertIn("CONTENT-CRITICAL: 3", ev)
+
+    def test_unverified_degree_lines_are_not_critical(self):
+        status, ev, _ = self._run({"degreeUnverified": 40, "degreeInvariant": 0}, False)
+        self.assertEqual(status, "GREEN")
+        self.assertNotIn("CONTENT-CRITICAL", ev)
+
 
 class HcFloorChainTest(unittest.TestCase):
     """OUT D183 hc-floor chain rule: the watch judges the below-floor run ending TODAY, or,
