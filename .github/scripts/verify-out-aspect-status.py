@@ -1182,6 +1182,13 @@ def c_discord_conformance():
         content_crit = sum(cc.get(k) or 0 for k in content_keys) \
                       + (1 if art.get("hasCriticalIssues") and not (reposts or any(cc.get(k) for k in content_keys)) else 0)
         art_note = f"artifact {art.get('timestamp', '?')}"
+    # Degree invariant measurement state (OUT-DISCORD-VERIFIER-BLINDSPOT-1 leg b). 0 violations
+    # on an unreadable or partly unreadable sidecar is not a measurement: unmeasured is never green.
+    deg_side = None
+    if isinstance(art, dict):
+        deg_side = (((art.get("alarmClasses") or {}).get("degree_invariant") or {}).get("sidecar"))
+        if not isinstance(deg_side, dict):
+            deg_side = None
     verify_runs = _runs_full(f"{ORG}/jobs-data-2026", "verify-discord.yml", 10)
     linked = [r for r in verify_runs if r.get("event") == "workflow_run"]
     vdead = ""
@@ -1219,6 +1226,12 @@ def c_discord_conformance():
         reds.append(f"REPOST: {reposts} sameIdReposts")
     if content_crit:
         reds.append(f"CONTENT-CRITICAL: {content_crit}")
+    if isinstance(deg_side, dict):
+        if deg_side.get("source") == "unreachable":
+            ylows.append(f"degree invariant unmeasured: sidecar unreachable ({deg_side.get('reason', 'no reason')})")
+        elif (deg_side.get("failedFiles") or 0) > 0 or deg_side.get("measured") == "partial":
+            ylows.append(f"degree invariant partly measured: {deg_side.get('failedFiles')} of "
+                         f"{deg_side.get('files')} sidecar files unreadable")
     if "FAILED" in vdead or "stale" in vdead:
         reds.append(vdead)
     elif vdead:
