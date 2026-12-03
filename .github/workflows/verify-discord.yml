@@ -93,6 +93,14 @@ jobs:
           DISCORD_OTHER_USA_INT_CHANNEL_ID: ${{ secrets.DISCORD_OTHER_USA_INT_CHANNEL_ID }}
           DISCORD_SPAIN_JOBS_CHANNEL_ID: ${{ secrets.DISCORD_SPAIN_JOBS_CHANNEL_ID }}
           DISCORD_SPAIN_INTERNSHIPS_CHANNEL_ID: ${{ secrets.DISCORD_SPAIN_INTERNSHIPS_CHANNEL_ID }}
+          # OUT-DISCORD-VERIFIER-BLINDSPOT-1 leg (b): the degree invariant joins each degree
+          # line to the poster's degree-fields public sidecar on R2 (read-only; the same
+          # repo secrets the upload step below already uses). Without them the verifier
+          # reports the sidecar as unreachable and no degree line as verified.
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
         run: node .github/scripts/processing/lib/verify-discord.js
 
       - name: Post results to summary
