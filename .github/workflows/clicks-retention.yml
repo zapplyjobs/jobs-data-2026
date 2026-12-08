@@ -87,6 +87,11 @@ on:
         required: false
         default: "null_ua,bare_mozilla,headless,malformed_chrome_ver,malformed_truncated"
         type: string
+      bot_daily_rebuild_stamps:
+        description: "Manual corrector, leave empty normally: comma list of clicks-bot-archive-ongoing stamps (runs that archived regrowth) with which, plus every baseline archive, public.clicks_bot_daily (the summary of deleted bot clicks) is REBUILT. Overlapping stamps are harmless: rows are counted once by id. Use after a run died between its aggregate write and its deletes, or whenever the table is in doubt. No click row is touched. Dispatch with mode=dry_run and bot_purge=off"
+        required: false
+        default: ""
+        type: string
   schedule:
     - cron: "55 6 * * 1"  # weekly Mondays 06:55Z — ENABLED 2026-10-19 on operator GO relayed via OUT D129-cont (INF-CLICKS-RETENTION-GO-1); first runs same day green: dry_run 38,988 exported, execute deleted=38,988, R2 archive verified
   push:
@@ -120,12 +125,18 @@ jobs:
       MODE: ${{ github.event.inputs.mode || ((github.event_name == 'schedule' || github.event_name == 'push') && 'execute') || 'dry_run' }}
       BOT_PURGE: ${{ github.event.inputs.bot_purge || (github.event_name == 'schedule' && 'execute') || 'off' }}
       PURGE_CLASSES: ${{ github.event.inputs.bot_purge_classes || (github.event_name == 'schedule' && 'null_ua,bare_mozilla,headless,malformed_chrome_ver,malformed_truncated,selfdeclared') || 'null_ua,bare_mozilla,headless,malformed_chrome_ver,malformed_truncated' }}
+      BOT_DAILY_REBUILD_STAMPS: ${{ github.event.inputs.bot_daily_rebuild_stamps || '' }}
     steps:
       - name: Validate inputs
         run: |
           [[ "$RETENTION_DAYS" =~ ^[0-9]+$ ]] || { echo "days must be numeric, got: $RETENTION_DAYS"; exit 1; }
           [[ "$MODE" == "dry_run" || "$MODE" == "execute" ]] || { echo "mode must be dry_run|execute"; exit 1; }
           [[ "$BOT_PURGE" == "off" || "$BOT_PURGE" == "rehearse" || "$BOT_PURGE" == "execute" ]] || { echo "bot_purge must be off|rehearse|execute"; exit 1; }
+          if [ -n "$BOT_DAILY_REBUILD_STAMPS" ]; then
+            [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]] || { echo "bot_daily_rebuild_stamps needs a manual workflow_dispatch"; exit 1; }
+            [[ "$MODE" == "dry_run" && "$BOT_PURGE" == "off" ]] || { echo "bot_daily_rebuild_stamps runs only with mode=dry_run and bot_purge=off (nothing else may touch the tables in the same run)"; exit 1; }
+            [[ "$BOT_DAILY_REBUILD_STAMPS" =~ ^[0-9]{8}T[0-9]{6}Z(,[0-9]{8}T[0-9]{6}Z)*$ ]] || { echo "bot_daily_rebuild_stamps must be stamps like 20261207T070511Z, comma separated"; exit 1; }
+          fi
           if [ "$BOT_PURGE" != "off" ]; then
             # deletes of archived bot classes (and their rehearsal) run ONLY from an explicit
             # dispatch, or from the weekly Monday cron (operator word 2026-11-30: the schedule
@@ -171,7 +182,9 @@ jobs:
             done
             printf '%s' "$OUT"
           }
-          PRED_VERSION=2   # bump to re-export the baseline when a class predicate changes
+          PRED_VERSION=2   # bump to re-export the baseline when a class predicate changes.
+          # After a bump: the purge works from the NEWEST baseline only and its baseline part
+          # is insert-once, so dispatch the REBUILD step once with every regrowth stamp.
           MARKER=$(mktemp)
           MARKER_OK=$(aws s3api get-object --bucket "$R2_BUCKET_NAME" --key "clicks-bot-archive-baseline/PRED_VERSION" "$MARKER" --endpoint-url "$R2_ENDPOINT" >/dev/null 2>&1 && cat "$MARKER" || echo "")
           rm -f "$MARKER"
@@ -464,9 +477,9 @@ jobs:
           aws s3api get-object --bucket "$R2_BUCKET_NAME" --key "$KEY" --endpoint-url "$R2_ENDPOINT" export/baseline-manifest.csv >/dev/null
           echo "baseline stamp=$STAMP — purging classes: $PURGE_CLASSES"
           # Concurrency guard (adversary fix, ADVERSARY-BOTDELETE q6): a dispatch that died
-          # mid-delete leaves its aggregate in clicks_bot_daily while a re-dispatch would
-          # re-export a smaller regrowth window and the upsert would overwrite those clicks
-          # away, with reconcile still green. So: never start under an IN_PROGRESS marker.
+          # mid-delete leaves its additive regrowth in clicks_bot_daily, and a re-dispatch
+          # would add the regrowth of every class it did not reach a second time. So:
+          # never start under an IN_PROGRESS marker; see the recovery runbook below.
           # KNOWN LIMIT (AdversaryBotDelete delta): a marker-READ failure here is treated as
           # no-marker — a narrow bypass window; a pass-1 download or verification failure
           # still aborts safely before any delete.
@@ -578,7 +591,8 @@ jobs:
           # so aggregate equals deleted to the row (minus ids already gone via the >90d path,
           # which the reconcile line reports). Written BEFORE any delete to (1) the upsert
           # table public.clicks_bot_daily — created if absent, unique on the three keys,
-          # rerun-idempotent, touched by no other step and by no rotation — and (2) a CSV next
+          # written as an insert-once baseline part plus an additive regrowth part, touched
+          # by no other step and by no rotation — and (2) a CSV next
           # to the ongoing archive manifest in the non-rotated prefix.
           AGG="export/botclass-daily.csv"
           # Merge the per-class aggregates by their FULL key (date, source, traffic_class),
@@ -596,27 +610,55 @@ jobs:
           fi
           psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 \
             -c "CREATE TABLE IF NOT EXISTS public.clicks_bot_daily (date date, source text, traffic_class text, clicks bigint, CONSTRAINT clicks_bot_daily_uk UNIQUE (date, source, traffic_class))"
-          # The stage/load/upsert/verify runs as four -c switches in ONE psql session (the
-          # temp table persists across switches; a mixed single -c string is sent to the
-          # server as SQL and \copy would syntax-error). The input is read with \copy
-          # (psql reads the file CLIENT-side), so a psqlq retry re-reads the merged file
-          # instead of continuing on an exhausted stdin pipe. Generic rule applied here: a
-          # COPY or INSERT result of 0 rows (or any count below the merged file) when rows
-          # were expected is a failure, never a success.
-          UPSERT_OUT=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
-            -c "CREATE TEMP TABLE agg_stage (date date, source text, traffic_class text, clicks bigint)" \
-            -c "\copy agg_stage FROM 'export/botclass-daily.csv' WITH (FORMAT csv, HEADER true)" \
-            -c "INSERT INTO public.clicks_bot_daily SELECT date, source, traffic_class, clicks FROM agg_stage ON CONFLICT (date, source, traffic_class) DO UPDATE SET clicks = EXCLUDED.clicks" \
-            -c "SELECT (SELECT sum(clicks) FROM agg_stage), (SELECT coalesce(sum(clicks),0) FROM public.clicks_bot_daily WHERE (date, source, traffic_class) IN (SELECT date, source, traffic_class FROM agg_stage)), (SELECT count(*) FROM public.clicks_bot_daily WHERE (date, source, traffic_class) IN (SELECT date, source, traffic_class FROM agg_stage))")
-          STAGED_SUM=$(printf '%s' "$UPSERT_OUT" | awk -F'|' 'NF==3{print $1; exit}')
-          DB_SUM=$(printf '%s' "$UPSERT_OUT" | awk -F'|' 'NF==3{print $2; exit}')
-          DB_ROWS=$(printf '%s' "$UPSERT_OUT" | awk -F'|' 'NF==3{print $3; exit}')
-          COPY_N=$(printf '%s' "$UPSERT_OUT" | awk '/^COPY [0-9]+$/{print $2; exit}')
-          INS_N=$(printf '%s' "$UPSERT_OUT" | awk '/^INSERT 0 [0-9]+$/{print $3; exit}')
-          if [ -z "$STAGED_SUM" ] || [ -z "$DB_SUM" ] || [ -z "$DB_ROWS" ] || [ -z "$COPY_N" ] || [ -z "$INS_N" ] || [ "$STAGED_SUM" != "$AGG_SUM" ] || [ "$DB_SUM" != "$AGG_SUM" ] || [ "$DB_ROWS" != "$DISTINCT_KEYS" ] || [ "$COPY_N" != "$DISTINCT_KEYS" ] || [ "$INS_N" != "$DISTINCT_KEYS" ]; then
-            echo "UPSERT VERIFY FAILED: in-memory clicks=$AGG_SUM (distinct keys=$DISTINCT_KEYS) vs database sum=${DB_SUM:-nothing} over this run's keys, database rows=${DB_ROWS:-nothing}, copy=$COPY_N, insert=$INS_N — aborting before any delete"; exit 1
+          # 2026-12-08 (first unattended weekly run 47768665924): this upsert used to
+          # OVERWRITE each key with baseline + the regrowth still in the click table. A
+          # week later the earlier run's regrowth is deleted, so its keys were rewritten
+          # with the baseline part alone and 48,044 archived-and-deleted clicks left the
+          # summary (table 2,050,621 -> 2,033,722 while 31,145 more rows were deleted).
+          # Now the two parts are written separately and the table only ever grows:
+          #   baseline part (from the baseline archive, the same every run): DO NOTHING
+          #   regrowth part (exactly the rows THIS run deletes):   clicks = clicks + new
+          # The stage/load/upsert/verify runs as -c switches in ONE psql session between
+          # an explicit BEGIN and COMMIT (a psqlq retry after a failure starts over from
+          # the rolled-back state, so the additive part can never land twice). The input
+          # is read with \copy (psql reads the file CLIENT-side). The verify is a DO block
+          # INSIDE the transaction: the table sum must equal the expected sum to the
+          # click, or the whole write rolls back. Rehearse writes the baseline part only
+          # (insert-once, idempotent): a run that deletes nothing adds nothing.
+          # KNOWN LIMIT: the additive part is not idempotent across a dead run that wrote
+          # its aggregate and deleted only some classes — see the recovery runbook below.
+          python3 -c 'import csv, glob; w = csv.writer(open("export/botclass-daily-parts.csv", "w", newline=""), lineterminator="\n"); w.writerow(["date", "source", "traffic_class", "part", "clicks"]); emit = lambda part, pat: [w.writerow([r[0], r[1], r[2], part, r[3]]) for p in sorted(glob.glob(pat)) for r in csv.reader(open(p)) if r]; emit("baseline", "export/purge-tmp/agg_[!R]*.csv"); emit("regrowth", "export/purge-tmp/agg_R_*.csv")'
+          read -r PART_B PART_R PART_ROWS _ < <(python3 -c 'import csv, sys; rows = [r for r in csv.reader(open(sys.argv[1])) if r and r[0] != "date"]; print(sum(int(r[4]) for r in rows if r[3] == "baseline"), sum(int(r[4]) for r in rows if r[3] == "regrowth"), len(rows), "end")' export/botclass-daily-parts.csv)
+          [[ "$PART_B" =~ ^[0-9]+$ && "$PART_R" =~ ^[0-9]+$ && "$PART_ROWS" =~ ^[0-9]+$ ]] || { echo "AGGREGATE PARTS FAILED: no part sums read from export/botclass-daily-parts.csv — aborting before any write"; exit 1; }
+          if [ "$PART_B" -ne "$BEXP_SUM" ] || [ "$PART_R" -ne "$REXP_SUM" ]; then
+            echo "AGGREGATE PARTS PARITY FAILED: baseline clicks=$PART_B vs exported $BEXP_SUM, regrowth clicks=$PART_R vs exported $REXP_SUM — aborting before any write"; exit 1
           fi
-          echo "aggregate upsert verified in-database: table sum=$DB_SUM over $DB_ROWS rows == in-memory clicks=$AGG_SUM / distinct keys=$DISTINCT_KEYS"
+          TABLE_BEFORE=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At -c "SELECT coalesce(sum(clicks),0) FROM public.clicks_bot_daily")
+          [[ "$TABLE_BEFORE" =~ ^[0-9]+$ ]] || { echo "UPSERT VERIFY FAILED: no table sum read before the write — aborting before any delete"; exit 1; }
+          if [ "$BOT_PURGE" = "rehearse" ]; then
+            EXPECT_AFTER=$TABLE_BEFORE
+          else
+            EXPECT_AFTER=$((TABLE_BEFORE + REXP_SUM))
+          fi
+          if [ "$TABLE_BEFORE" -eq 0 ]; then EXPECT_AFTER=$((EXPECT_AFTER + BEXP_SUM)); fi
+          if [ "$BOT_PURGE" = "rehearse" ]; then
+            REGROWTH_SQL=(-c "SELECT 0")
+          else
+            REGROWTH_SQL=(-c "INSERT INTO public.clicks_bot_daily SELECT date, source, traffic_class, clicks FROM agg_stage WHERE part = 'regrowth' ON CONFLICT (date, source, traffic_class) DO UPDATE SET clicks = clicks_bot_daily.clicks + EXCLUDED.clicks")
+          fi
+          UPSERT_OUT=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
+            -c "BEGIN" \
+            -c "CREATE TEMP TABLE agg_stage (date date, source text, traffic_class text, part text, clicks bigint)" \
+            -c "\copy agg_stage FROM 'export/botclass-daily-parts.csv' WITH (FORMAT csv, HEADER true)" \
+            -c "INSERT INTO public.clicks_bot_daily SELECT date, source, traffic_class, clicks FROM agg_stage WHERE part = 'baseline' ON CONFLICT (date, source, traffic_class) DO NOTHING" \
+            "${REGROWTH_SQL[@]}" \
+            -c "DO \$\$ BEGIN IF (SELECT coalesce(sum(clicks),0) FROM public.clicks_bot_daily) <> $EXPECT_AFTER THEN RAISE EXCEPTION 'UPSERT VERIFY FAILED: table sum % <> expected $EXPECT_AFTER (before $TABLE_BEFORE + this run''s parts). If the table was damaged, rebuild it from the archives first: manual dispatch with bot_daily_rebuild_stamps', (SELECT coalesce(sum(clicks),0) FROM public.clicks_bot_daily); END IF; END \$\$" \
+            -c "COMMIT" \
+            -c "SELECT (SELECT count(*) FROM public.clicks_bot_daily), (SELECT coalesce(sum(clicks),0) FROM public.clicks_bot_daily)")
+          echo "$UPSERT_OUT" | grep -E '^COPY [0-9]+$' | awk -v n="$PART_ROWS" '$2 != n { bad = 1 } END { if (bad || NR == 0) exit 1 }' || { echo "UPSERT VERIFY FAILED: staged copy is not $PART_ROWS (key, part) rows — aborting before any delete"; exit 1; }
+          TABLE_AFTER=$(printf '%s' "$UPSERT_OUT" | awk -F'|' 'NF==2{print $2; exit}')
+          [ -n "$TABLE_AFTER" ] || { echo "UPSERT VERIFY FAILED: no table sum in the psql output — aborting before any delete"; exit 1; }
+          echo "aggregate verified in-database: table sum=$TABLE_AFTER (was $TABLE_BEFORE) == expected $EXPECT_AFTER; this run's parts: baseline=$PART_B clicks (insert once), regrowth=$PART_R clicks ($( [ "$BOT_PURGE" = "rehearse" ] && echo 'NOT written in rehearse' || echo 'added' ))"
           aws s3api put-object --bucket "$R2_BUCKET_NAME" \
             --key "clicks-bot-archive-ongoing/${RT_STAMP}/botclass-daily.csv" --body "$AGG" \
             --endpoint-url "$R2_ENDPOINT" >/dev/null
@@ -631,7 +673,7 @@ jobs:
               --key "clicks-bot-archive-ongoing/${RT_STAMP}/manifest.csv" --body "$OM" \
               --endpoint-url "$R2_ENDPOINT" >/dev/null
           fi
-          echo "aggregate upserted to public.clicks_bot_daily: groups=$(($(wc -l < "$AGG") - 1)) clicks=$AGG_SUM; CSV at clicks-bot-archive-ongoing/${RT_STAMP}/botclass-daily.csv"
+          echo "aggregate written to public.clicks_bot_daily: this run's parts baseline=$PART_B + regrowth=$PART_R = $AGG_SUM clicks over $(($(wc -l < "$AGG") - 1)) keys (archived per run); CSV at clicks-bot-archive-ongoing/${RT_STAMP}/botclass-daily.csv"
           # IN_PROGRESS marker: written after the aggregate upsert, BEFORE the first delete.
           # If this dispatch dies mid-delete, the marker survives and every later dispatch
           # refuses (see the guard at the top) — protecting clicks_bot_daily from an
@@ -658,7 +700,7 @@ jobs:
             WDEL_SUM=0; WMISS_SUM=0; WREG_SUM=0
             RECAP=export/rehearsal-summary.txt
             echo "class,baseline_ids,would_delete,already_missing,regrowth_would_delete,expected_residual_after" > "$RECAP"
-            echo "REHEARSAL bot_purge=rehearse — pass 1 ran in full (archives manifest-verified, regrowth exported+archived, aggregate upserted to public.clicks_bot_daily, restore rehearsal passed, IN_PROGRESS marker written). PASS 2 is REPLACED by the plan below: nothing is deleted."
+            echo "REHEARSAL bot_purge=rehearse — pass 1 ran in full (archives manifest-verified, regrowth exported+archived, restore rehearsal passed, IN_PROGRESS marker written; in clicks_bot_daily only the insert-once baseline part was ensured, the additive regrowth part is NOT written by a run that deletes nothing). PASS 2 is REPLACED by the plan below: nothing is deleted."
             echo "click table rows now: $TABLE_NOW"
             AFTER=$TABLE_NOW   # carried across classes: the deletes would run sequentially
             for CLASS in "${SELECTED[@]}"; do
@@ -695,7 +737,7 @@ jobs:
             done
             echo "-- aggregate check it would run: AGGREGATE RECONCILE FAILED unless clicks_bot_daily clicks=$AGG_SUM == would_delete $((WDEL_SUM + WREG_SUM)) + already_missing $WMISS_SUM"
             aws s3api delete-object --bucket "$R2_BUCKET_NAME" --key "$MARKER_KEY" --endpoint-url "$R2_ENDPOINT" >/dev/null
-            echo "IN_PROGRESS marker cleared — no deletes were issued; clicks_bot_daily keeps this run's upsert (groups=$(($(wc -l < "$AGG") - 1)), clicks=$AGG_SUM)"
+            echo "IN_PROGRESS marker cleared — no deletes were issued; clicks_bot_daily sum is $TABLE_AFTER (the regrowth part of this rehearsal, $PART_R clicks, was not written)"
             echo "REHEARSAL COMPLETE: 0 rows deleted"
             exit 0
           fi
@@ -752,11 +794,135 @@ jobs:
           aws s3api delete-object --bucket "$R2_BUCKET_NAME" --key "$MARKER_KEY" --endpoint-url "$R2_ENDPOINT" >/dev/null
           echo "pass 2 complete — IN_PROGRESS marker cleared"
           # RECOVERY RUNBOOK (marker left by a dead run — reached only via manual marker
-          # removal, see the refusal at the top): re-dispatch FIRST (its pass 1 re-aggregates
-          # and re-upserts the full window it will delete). Only if a top-up is needed
-          # afterwards, add additively from the dead run's completed-class regrowth CSVs under
-          # its agg_stamp — NEVER by merging that run's botclass-daily.csv whole, which would
-          # double-count its baseline rows.
+          # removal, see the refusal at the top): re-dispatch FIRST. Its pass 1 adds the
+          # regrowth of the rows it will still delete; rows the dead run already deleted are
+          # gone and their clicks are already in clicks_bot_daily. If the dead run's log shows
+          # "aggregate verified in-database" before it died, the re-dispatch adds the regrowth
+          # of every class the dead run did NOT reach a second time. So after it, dispatch the
+          # REBUILD step with the stamp of EVERY run that archived regrowth (the dead run's,
+          # the re-dispatch's and all earlier ones): it counts distinct archived ids, so
+          # overlapping stamps are harmless and the table equals the archives. A dead run that
+          # wrote its aggregate but died before its manifest upload has no stamp: rebuild from
+          # the stamps that exist; its rows are still in the click table and are archived under
+          # the re-dispatch's stamp. Never top up by hand.
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_DEFAULT_REGION: auto
+      # Manual corrector for public.clicks_bot_daily (added 2026-12-08: the first unattended
+      # weekly run had overwritten 48,044 archived-and-deleted clicks out of it). Rebuilds
+      # the table from the immutable archives — every baseline archive plus the regrowth
+      # archives of the stamps named in the input — counting DISTINCT row ids, so the table
+      # equals everything archived and deleted: every archive key is overwritten, keys the
+      # archives do not hold are removed. Overlapping stamps are harmless (a rehearse stamp's
+      # rows, or a dead run's stamp together with its re-dispatch's: the same ids count
+      # once). Idempotent. The verify (table sum and row count equal the archives) runs
+      # inside the same transaction, so a mismatch rolls the whole write back. No click row
+      # is read or touched.
+      - name: Check out the aggregate script (rebuild only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.bot_daily_rebuild_stamps != '' }}
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 1
+      - name: Rebuild clicks_bot_daily from the archives (manual; stamps input)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.bot_daily_rebuild_stamps != '' }}
+        run: |
+          set -euo pipefail
+          PSQL=/usr/lib/postgresql/17/bin/psql
+          psqlq() {
+            local N=0
+            until OUT=$($PSQL "$@"); do
+              N=$((N + 1))
+              if [ "$N" -ge 3 ]; then echo "psql failed after 3 attempts" >&2; return 1; fi
+              echo "psql attempt $N failed — retrying in 15s"
+              sleep 15
+            done
+            printf '%s' "$OUT"
+          }
+          mkdir -p export/rebuild-tmp
+          NFILES=0
+          IFS=',' read -ra STAMPS <<< "$BOT_DAILY_REBUILD_STAMPS"
+          for S in "${STAMPS[@]}"; do
+            aws s3api get-object --bucket "$R2_BUCKET_NAME" --key "clicks-bot-archive-ongoing/${S}/manifest.csv" --endpoint-url "$R2_ENDPOINT" "export/rebuild-tmp/manifest_${S}.csv" >/dev/null 2>&1 \
+              || { echo "REFUSING: no manifest under clicks-bot-archive-ongoing/${S}/ — not a stamp of a run that archived regrowth"; exit 1; }
+            echo "stamp $S:"
+            while IFS=, read -r CLASS RCOUNT REXP RMIN RMAX RT_TS; do
+              [[ "$CLASS" =~ ^(null_ua|selfdeclared|bare_mozilla|headless|malformed_chrome_ver|malformed_truncated)$ ]] || continue
+              [[ "$REXP" =~ ^[0-9]+$ ]] || { echo "REFUSING: no exported figure for $CLASS in the manifest of $S"; exit 1; }
+              [ "$REXP" -gt 0 ] || continue
+              aws s3api get-object --bucket "$R2_BUCKET_NAME" --key "clicks-bot-archive-ongoing/${S}/${CLASS}.csv.gz" --endpoint-url "$R2_ENDPOINT" "export/rebuild-tmp/${S}_${CLASS}.csv.gz" >/dev/null
+              gunzip -f "export/rebuild-tmp/${S}_${CLASS}.csv.gz"
+              printf '%s\n' "$REXP" > "export/rebuild-tmp/${S}_${CLASS}.csv.expected"
+              NFILES=$((NFILES + 1))
+              echo "  $CLASS regrowth archived=$REXP"
+            done < "export/rebuild-tmp/manifest_${S}.csv"
+          done
+          # Every baseline archive of the CURRENT predicate version (the marker under
+          # clicks-bot-archive-baseline/PRED_VERSION), and every class of its manifest. An
+          # archive of a superseded version is skipped (R2 holds the v1 export beside the v2
+          # one; v1's classes overlapped, so its rows are the same ids under other class
+          # names). A class left out here would lose its whole deleted history to the DELETE
+          # below while the run stayed green (reviewer finding, 2026-12-08).
+          PMARK=$(mktemp)
+          PREDV=$(aws s3api get-object --bucket "$R2_BUCKET_NAME" --key "clicks-bot-archive-baseline/PRED_VERSION" --endpoint-url "$R2_ENDPOINT" "$PMARK" >/dev/null && cat "$PMARK" || true)
+          rm -f "$PMARK"
+          [[ "$PREDV" =~ ^[0-9]+$ ]] || { echo "REFUSING: no predicate-version marker under clicks-bot-archive-baseline/"; exit 1; }
+          # aws text output prints a list of keys on ONE tab-joined line: one key per line here.
+          BKEYS=$(aws s3api list-objects-v2 --bucket "$R2_BUCKET_NAME" --prefix "clicks-bot-archive-baseline/" \
+            --query "Contents[?ends_with(Key, '/manifest.csv')].Key" --output text --endpoint-url "$R2_ENDPOINT" | tr '\t' '\n')
+          BSTAMPS=""
+          while IFS= read -r K; do
+            [[ "$K" =~ ^clicks-bot-archive-baseline/[0-9]{8}T[0-9]{6}Z/manifest\.csv$ ]] || continue
+            BSTAMPS="$BSTAMPS ${K#clicks-bot-archive-baseline/}"
+          done <<< "$BKEYS"
+          BSTAMPS="${BSTAMPS//\/manifest.csv/}"
+          [ -n "$BSTAMPS" ] || { echo "REFUSING: no baseline manifest under clicks-bot-archive-baseline/"; exit 1; }
+          for STAMP in $BSTAMPS; do
+            aws s3api get-object --bucket "$R2_BUCKET_NAME" --key "clicks-bot-archive-baseline/${STAMP}/manifest.csv" --endpoint-url "$R2_ENDPOINT" "export/rebuild-tmp/baseline-manifest_${STAMP}.csv" >/dev/null
+            MPRED=$(awk -F, 'NR>1 && NF>=7 {print $7; exit}' "export/rebuild-tmp/baseline-manifest_${STAMP}.csv")
+            echo "baseline stamp=$STAMP (predicate version ${MPRED:-none}; current $PREDV)"
+            if [ "$MPRED" != "$PREDV" ]; then echo "  skipped: not the current predicate version"; continue; fi
+            while IFS=, read -r CLASS FCOUNT EXPORTED RMIN RMAX RTS PRED; do
+              [[ "$CLASS" =~ ^(null_ua|selfdeclared|bare_mozilla|headless|malformed_chrome_ver|malformed_truncated)$ ]] || continue
+              [[ "$EXPORTED" =~ ^[0-9]+$ ]] || { echo "REFUSING: no exported figure for $CLASS in baseline manifest $STAMP"; exit 1; }
+              [ "$EXPORTED" -gt 0 ] || continue
+              aws s3api get-object --bucket "$R2_BUCKET_NAME" --key "clicks-bot-archive-baseline/${STAMP}/${CLASS}.csv.gz" --endpoint-url "$R2_ENDPOINT" "export/rebuild-tmp/B_${STAMP}_${CLASS}.csv.gz" >/dev/null
+              gunzip -f "export/rebuild-tmp/B_${STAMP}_${CLASS}.csv.gz"
+              printf '%s\n' "$EXPORTED" > "export/rebuild-tmp/B_${STAMP}_${CLASS}.csv.expected"
+              NFILES=$((NFILES + 1))
+              echo "  $CLASS baseline=$EXPORTED"
+            done < "export/rebuild-tmp/baseline-manifest_${STAMP}.csv"
+          done
+          # One row per (date, source, traffic_class) over DISTINCT ids. The script checks each
+          # file's row count against its manifest figure and exits 2 on a mismatch.
+          [ "$NFILES" -gt 0 ] || { echo "REFUSING: no archive file to rebuild from"; exit 1; }
+          python3 .github/scripts/clicks-bot-daily-rebuild.py export/rebuild-tmp export/botclass-daily-rebuild.csv | tee export/rebuild-aggregate.txt
+          read -r ARCH_B ARCH_R ARCH_ROWS _ < <(tail -n 1 export/rebuild-aggregate.txt; echo end)
+          [[ "$ARCH_B" =~ ^[0-9]+$ && "$ARCH_R" =~ ^[0-9]+$ && "$ARCH_ROWS" =~ ^[0-9]+$ ]] || { echo "REFUSING: no archive sums read — rebuild stops before any write"; exit 1; }
+          TRUTH=$((ARCH_B + ARCH_R))
+          TABLE_BEFORE=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At -c "SELECT coalesce(sum(clicks),0) FROM public.clicks_bot_daily")
+          [[ "$TABLE_BEFORE" =~ ^[0-9]+$ ]] || { echo "REFUSING: no table sum read — rebuild stops before any write"; exit 1; }
+          psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
+            -c "CREATE TABLE IF NOT EXISTS public.clicks_bot_daily (date date, source text, traffic_class text, clicks bigint, CONSTRAINT clicks_bot_daily_uk UNIQUE (date, source, traffic_class))"
+          REBUILD_OUT=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
+            -c "BEGIN" \
+            -c "CREATE TEMP TABLE agg_stage (date date, source text, traffic_class text, clicks bigint)" \
+            -c "\copy agg_stage FROM 'export/botclass-daily-rebuild.csv' WITH (FORMAT csv, HEADER true)" \
+            -c "INSERT INTO public.clicks_bot_daily SELECT date, source, traffic_class, clicks FROM agg_stage ON CONFLICT (date, source, traffic_class) DO UPDATE SET clicks = EXCLUDED.clicks" \
+            -c "DELETE FROM public.clicks_bot_daily WHERE (date, source, traffic_class) NOT IN (SELECT date, source, traffic_class FROM agg_stage)" \
+            -c "DO \$\$ BEGIN IF (SELECT coalesce(sum(clicks),0) FROM public.clicks_bot_daily) <> $TRUTH OR (SELECT count(*) FROM public.clicks_bot_daily) <> $ARCH_ROWS THEN RAISE EXCEPTION 'REBUILD VERIFY FAILED: table (rows %, clicks %) <> archives ($ARCH_ROWS rows, $TRUTH clicks)', (SELECT count(*) FROM public.clicks_bot_daily), (SELECT coalesce(sum(clicks),0) FROM public.clicks_bot_daily); END IF; END \$\$" \
+            -c "COMMIT" \
+            -c "SELECT (SELECT count(*) FROM public.clicks_bot_daily), (SELECT coalesce(sum(clicks),0) FROM public.clicks_bot_daily)")
+          read -r TABLE_ROWS TABLE_AFTER _ < <(printf '%s\n' "$REBUILD_OUT" | awk -F'|' 'NF==2{print $1, $2; exit}'; echo end)
+          [ "$TABLE_AFTER" = "$TRUTH" ] && [ "$TABLE_ROWS" = "$ARCH_ROWS" ] || { echo "REBUILD VERIFY FAILED after commit: table rows=$TABLE_ROWS clicks=${TABLE_AFTER:-nothing} vs archives $ARCH_ROWS rows, $TRUTH clicks"; exit 1; }
+          {
+            echo "## clicks_bot_daily rebuilt from the archives (stamps: $BOT_DAILY_REBUILD_STAMPS; baseline stamps:$BSTAMPS)"
+            echo "- table: $TABLE_ROWS rows, $TABLE_AFTER clicks (before: $TABLE_BEFORE clicks)"
+            echo "- archives: baseline $ARCH_B + regrowth $ARCH_R = $TRUTH clicks over $ARCH_ROWS keys; verified inside the write transaction"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
         env:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
