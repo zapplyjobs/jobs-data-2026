@@ -6,6 +6,7 @@ on:
     - cron: '0 * * * *'  # hourly (was 6h) — INF-CHECK40-ASPECT-STALENESS-1 (2026-08-31): a 6h publisher feeding a 10-min alerter left up-to-6h zombie RED after recovery (observed: out/infrastructure RED from 18:07Z persisted past the 23:07Z recovery). Public repo = free minutes. Matrix flags >7d amber.
   workflow_dispatch:
   push:
+    branches: [main]  # a branch push published the live payload before review (2026-12-07); push publishes from main only
     paths:
       - '.github/scripts/verify-out-aspect-status.py'
       - '.github/workflows/publish-out-aspect-status.yml'
