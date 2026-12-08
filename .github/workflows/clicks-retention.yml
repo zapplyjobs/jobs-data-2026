@@ -79,7 +79,7 @@ on:
         default: "off"
         type: choice
         options:
-          - off
+          - "off"   # quoted on purpose: a bare `off` is the boolean false in YAML, and a dispatch with bot_purge=off was refused (422) until 2026-12-08
           - rehearse
           - execute
       bot_purge_classes:
@@ -604,7 +604,6 @@ jobs:
           # clicks_bot_daily empty). After this, every key appears exactly once.
           python3 -c 'import csv, glob, collections; c = collections.Counter(); [c.update({(r[0], r[1], r[2]): int(r[3])}) for p in sorted(glob.glob("export/purge-tmp/agg_*.csv")) for r in csv.reader(open(p)) if r and r[0] != "date"]; w = csv.writer(open("export/botclass-daily.csv", "w", newline=""), lineterminator="\n"); w.writerow(["date", "source", "traffic_class", "clicks"]); [w.writerow([k[0], k[1], k[2], c[k]]) for k in sorted(c)]'
           AGG_SUM=$(python3 -c 'import csv, sys; print(sum(int(r[3]) for r in csv.reader(open(sys.argv[1])) if r and r[0] != "date"))' "$AGG")
-          DISTINCT_KEYS=$(awk 'NR>1' "$AGG" | wc -l)
           if [ "$AGG_SUM" -ne "$((BEXP_SUM + REXP_SUM))" ]; then
             echo "AGGREGATE PARITY FAILED: agg clicks=$AGG_SUM vs exported rows=$((BEXP_SUM + REXP_SUM)) — aborting before any delete"; exit 1
           fi
@@ -849,7 +848,7 @@ jobs:
             aws s3api get-object --bucket "$R2_BUCKET_NAME" --key "clicks-bot-archive-ongoing/${S}/manifest.csv" --endpoint-url "$R2_ENDPOINT" "export/rebuild-tmp/manifest_${S}.csv" >/dev/null 2>&1 \
               || { echo "REFUSING: no manifest under clicks-bot-archive-ongoing/${S}/ — not a stamp of a run that archived regrowth"; exit 1; }
             echo "stamp $S:"
-            while IFS=, read -r CLASS RCOUNT REXP RMIN RMAX RT_TS; do
+            while IFS=, read -r CLASS _ REXP _ _ _; do
               [[ "$CLASS" =~ ^(null_ua|selfdeclared|bare_mozilla|headless|malformed_chrome_ver|malformed_truncated)$ ]] || continue
               [[ "$REXP" =~ ^[0-9]+$ ]] || { echo "REFUSING: no exported figure for $CLASS in the manifest of $S"; exit 1; }
               [ "$REXP" -gt 0 ] || continue
@@ -885,7 +884,7 @@ jobs:
             MPRED=$(awk -F, 'NR>1 && NF>=7 {print $7; exit}' "export/rebuild-tmp/baseline-manifest_${STAMP}.csv")
             echo "baseline stamp=$STAMP (predicate version ${MPRED:-none}; current $PREDV)"
             if [ "$MPRED" != "$PREDV" ]; then echo "  skipped: not the current predicate version"; continue; fi
-            while IFS=, read -r CLASS FCOUNT EXPORTED RMIN RMAX RTS PRED; do
+            while IFS=, read -r CLASS _ EXPORTED _ _ _ _; do
               [[ "$CLASS" =~ ^(null_ua|selfdeclared|bare_mozilla|headless|malformed_chrome_ver|malformed_truncated)$ ]] || continue
               [[ "$EXPORTED" =~ ^[0-9]+$ ]] || { echo "REFUSING: no exported figure for $CLASS in baseline manifest $STAMP"; exit 1; }
               [ "$EXPORTED" -gt 0 ] || continue
