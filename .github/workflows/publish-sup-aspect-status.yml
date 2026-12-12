@@ -8,6 +8,7 @@ on:
     - cron: '15 * * * *'  # hourly at :15 — offset from the 06:00 daily decay-monitor run (completes ~06:10) so the freshness check never samples mid-run (SUP-CIGATE-IDENT-FYI-1 race fix)
   workflow_dispatch:
   push:
+    branches: [main]
     paths:
       - '.github/scripts/verify-sup-aspect-status.py'
       - '.github/workflows/publish-sup-aspect-status.yml'
