@@ -41,19 +41,21 @@
 # mass deletes leave dead tuples and stale stats (the dashboard count query degrades
 # until then — run by hand after the 2026-11-30 live purges, now part of the run).
 # The vacuum runs even when the purge refuses or aborts (it is lossless); the run
-# itself still fails loudly. Deletes strictly by primary-key ids proven present in the
-# baseline archive (manifest + downloaded line-count verified first), every statement
-# capped at the baseline export timestamp; post-baseline regrowth is archived to
-# the non-rotated clicks-bot-archive-ongoing/ prefix BEFORE its delete slice, and the last
-# slice's upper bound is that export's own timestamp. Per-class reconcile counts are written
-# to the run summary. Adding a class at dispatch time requires no code change: pass its name
-# in bot_purge_classes (it must already exist in the baseline manifest).
-# bot_purge=rehearse: identical pass 1 against real data (archive verification, regrowth
+# itself still fails loudly. Baseline-id deletion pass retired 2026-12-12 (operator GO:
+# all 2,002,215 baseline ids already deleted by 2026-12-07 run 47768665924): the purge
+# now reads the baseline manifest for each class's lower-bound timestamp (BASELINE_TS),
+# archives post-baseline regrowth to the non-rotated clicks-bot-archive-ongoing/ prefix
+# with exact count parity and a rolled-back temp-table restore rehearsal on the first
+# non-empty regrowth class, and deletes only the archived regrowth window
+# (created_at > BASELINE_TS AND created_at <= RT_TS). Per-class reconcile counts are
+# written to the run summary. Adding a class at dispatch time requires no code change:
+# pass its name in bot_purge_classes (it must already exist in the baseline manifest).
+# bot_purge=rehearse: identical pass 1 against real data (manifest verification, regrowth
 # export+archive, restore rehearsal), then the delete pass is REPLACED by a printed
-# rehearsal — the exact DELETE statement per class and id-slice with its id count, the
-# expected click-table count after it, and the reconcile line it would be checked against.
-# No DELETE is issued anywhere in the run (the standing delete steps skip too) and the run
-# ends with "REHEARSAL COMPLETE: 0 rows deleted". Same dispatch gate as execute.
+# rehearsal — the exact regrowth DELETE statement per class, the expected click-table
+# count after it, and the reconcile line it would be checked against. No DELETE is issued
+# anywhere in the run (the standing delete steps skip too) and the run ends with
+# "REHEARSAL COMPLETE: 0 rows deleted". Same dispatch gate as execute.
 # No scheduled run writes a summary table (cut 2026-12-08): public.clicks_bot_daily is built
 # from the archives on demand by the manual rebuild step.
 
@@ -446,7 +448,7 @@ jobs:
           PRED[malformed_chrome_ver]="user_agent ~ 'Chrome/[0-9]{1,3}(\.[0-9]+){0,2} Safari' AND coalesce(referrer,'') = '' AND user_agent !~* 'headlesschrome' AND $NOTSD"
           PRED[malformed_truncated]="user_agent LIKE 'Mozilla/5.0%' AND user_agent <> 'Mozilla/5.0' AND user_agent NOT LIKE '%compatible;%' AND user_agent !~ '(Safari/[0-9]|Firefox/[0-9]|Chrome/[0-9]|Edg[A-Za-z]*/[0-9])' AND coalesce(referrer,'') = '' AND $NOTSD"
           mkdir -p export/purge-tmp export/ongoing
-          echo "class,baseline_exported,baseline_deleted,already_missing,regrowth_exported,regrowth_deleted,residual_after" > export/reconcile.csv
+          echo "class,regrowth_exported,regrowth_deleted,residual_after" > export/reconcile.csv
           RT_STAMP=$(date -u +%Y%m%dT%H%M%SZ)
           RT_TS=$(date -u '+%Y-%m-%d %H:%M:%S+00')
           OM="export/ongoing/manifest.csv"
@@ -458,61 +460,23 @@ jobs:
           fi
           STAMP=$(echo "$KEY" | cut -d/ -f2)
           aws s3api get-object --bucket "$R2_BUCKET_NAME" --key "$KEY" --endpoint-url "$R2_ENDPOINT" export/baseline-manifest.csv >/dev/null
-          echo "baseline stamp=$STAMP — purging classes: $PURGE_CLASSES"
+          echo "baseline stamp=$STAMP — purging regrowth for classes: $PURGE_CLASSES"
           IFS=',' read -ra SELECTED <<< "$PURGE_CLASSES"
-          # PASS 1 — verify archives, export and archive the regrowth. NO deletes here.
+          # PASS 1 — verify baseline manifest membership, export and archive regrowth. NO deletes here.
           REHEARSED=0
           for CLASS in "${SELECTED[@]}"; do
             ROW=$(awk -F, -v c="$CLASS" '$1==c{print; exit}' export/baseline-manifest.csv)
             if [ -z "$ROW" ]; then echo "REFUSING: class '$CLASS' not in baseline manifest"; exit 1; fi
-            EXPORTED=$(echo "$ROW" | cut -d, -f3)
-            MIN_ID=$(echo "$ROW" | cut -d, -f4)
-            MAX_ID=$(echo "$ROW" | cut -d, -f5)
             BASELINE_TS=$(echo "$ROW" | cut -d, -f6)
+            if [ -z "$BASELINE_TS" ]; then echo "REFUSING: missing baseline timestamp for class '$CLASS'"; exit 1; fi
             WHERE="${PRED[$CLASS]} AND $NOTHOLD"
-            aws s3api get-object --bucket "$R2_BUCKET_NAME" --key "clicks-bot-archive-baseline/${STAMP}/${CLASS}.csv.gz" --endpoint-url "$R2_ENDPOINT" export/purge-tmp/${CLASS}.csv.gz >/dev/null
-            gunzip -f export/purge-tmp/${CLASS}.csv.gz
-            LOCAL_N=$(python3 -c 'import csv, sys; print(sum(1 for _ in csv.reader(open(sys.argv[1]))) - 1)' export/purge-tmp/${CLASS}.csv)
-            if [ "$LOCAL_N" -ne "$EXPORTED" ]; then
-              echo "REFUSING: $CLASS archive holds $LOCAL_N rows, manifest says $EXPORTED"; exit 1
-            fi
-            # Restore rehearsal (rollback proof, production untouched): one archived class
-            # slice is loaded into a temp table inside a transaction that is rolled back;
-            # the count must equal the manifest. Proves the re-import path works before
-            # any real delete depends on it.
-            if [ "$REHEARSED" -eq 0 ]; then
-              # The archive files carry CRLF data rows (the exporter's csv.writer used its
-              # default \r\n line terminator; the header row is LF). psql COPY rejects a
-              # bare CR in unquoted data, so every archive loader strips TRAILING CRs
-              # first (a quoted CR inside a field must survive — hence sed, not tr -d).
-              # First seen live: the first rehearsal dispatch aborted here with "unquoted
-              # carriage return found in data" and 0 rows loaded.
-              sed 's/\r$//' export/purge-tmp/${CLASS}.csv > export/purge-tmp/${CLASS}.loaded.csv
-              # psql -At -c with multiple statements still prints command tags
-              # (BEGIN / CREATE TABLE / COPY n / count / ROLLBACK) — the bare-digit line
-              # is the count; awk picks it (caught by AdversaryBotDelete delta check:
-              # the raw capture broke the integer comparison in CI)
-              REHEARSE_N=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
-                -c "BEGIN; CREATE TEMP TABLE rehearse_restore (id uuid, source text, landing_page text, referrer text, user_agent text, created_at timestamptz); COPY rehearse_restore FROM STDIN WITH (FORMAT csv, HEADER true); SELECT count(*) FROM rehearse_restore; ROLLBACK;" \
-                < export/purge-tmp/${CLASS}.loaded.csv | awk '/^[0-9]+$/{print; exit}')
-              rm -f export/purge-tmp/${CLASS}.loaded.csv
-              # An EMPTY capture (no bare-digit line at all) must also fail: a bare
-              # `[ "" -ne N ]` errors as an if-condition, never trips set -e, and would
-              # "pass" the rehearsal while having verified nothing.
-              if [ -z "$REHEARSE_N" ] || [ "$REHEARSE_N" -ne "$EXPORTED" ]; then
-                echo "RESTORE REHEARSAL FAILED for $CLASS: temp table loaded ${REHEARSE_N:-nothing}, manifest says $EXPORTED — aborting before any delete"; exit 1
-              fi
-              REHEARSED=1
-              echo "restore rehearsal: $CLASS temp-table load = $REHEARSE_N rows == manifest $EXPORTED (transaction rolled back, production untouched)"
-            fi
-            tail -n +2 export/purge-tmp/${CLASS}.csv | cut -d, -f1 > export/purge-tmp/${CLASS}.ids
             RCOUNT=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
               -c "SELECT count(*) FROM zapply_analytics_clicks WHERE $WHERE AND created_at > '$BASELINE_TS' AND created_at <= '$RT_TS'")
             # An empty count makes `[ "" -ne N ]` error, which reads as "not unequal" and never trips set -e (found by a planted failure 2026-12-08): every count read is checked.
             [[ "$RCOUNT" =~ ^[0-9]+$ ]] || { echo "REFUSING: no regrowth count read for $CLASS"; exit 1; }
             REXP=0
             if [ "$RCOUNT" -gt 0 ]; then
-              echo "  class=$CLASS regrowth rows=$RCOUNT since baseline — archiving now (its delete is pass 2)"
+              echo "  class=$CLASS regrowth rows=$RCOUNT since baseline ($BASELINE_TS) — archiving now (its delete is pass 2)"
               RCSV="export/ongoing/${CLASS}.csv"
               echo "id,source,landing_page,referrer,user_agent,created_at" > "$RCSV"
               LAST=""; RMIN=""; RMAX=""; REXP=0
@@ -532,6 +496,21 @@ jobs:
               if [ "$REXP" -ne "$RCOUNT" ]; then
                 echo "COUNT PARITY FAILED for $CLASS regrowth: exported=$REXP forecast=$RCOUNT — aborting before any delete"; exit 1
               fi
+              # Restore rehearsal (rollback proof, production untouched): first non-empty
+              # regrowth archive is loaded into a temp table inside a rolled-back transaction;
+              # the count must equal REXP before any real delete depends on it.
+              if [ "$REHEARSED" -eq 0 ]; then
+                sed 's/\r$//' "$RCSV" > "export/purge-tmp/${CLASS}.loaded.csv"
+                REHEARSE_N=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
+                  -c "BEGIN; CREATE TEMP TABLE rehearse_restore (id uuid, source text, landing_page text, referrer text, user_agent text, created_at timestamptz); COPY rehearse_restore FROM STDIN WITH (FORMAT csv, HEADER true); SELECT count(*) FROM rehearse_restore; ROLLBACK;" \
+                  < "export/purge-tmp/${CLASS}.loaded.csv" | awk '/^[0-9]+$/{print; exit}')
+                rm -f "export/purge-tmp/${CLASS}.loaded.csv"
+                if [ -z "$REHEARSE_N" ] || [ "$REHEARSE_N" -ne "$REXP" ]; then
+                  echo "RESTORE REHEARSAL FAILED for $CLASS: temp table loaded ${REHEARSE_N:-nothing}, exported says $REXP — aborting before any delete"; exit 1
+                fi
+                REHEARSED=1
+                echo "restore rehearsal: $CLASS temp-table load = $REHEARSE_N rows == exported $REXP (transaction rolled back, production untouched)"
+              fi
               gzip -f "$RCSV"
               aws s3api put-object --bucket "$R2_BUCKET_NAME" \
                 --key "clicks-bot-archive-ongoing/${RT_STAMP}/${CLASS}.csv.gz" --body "$RCSV.gz" \
@@ -545,8 +524,8 @@ jobs:
               rm -f "$RCSV.gz"
               echo "  class=$CLASS regrowth archived=$REXP"
             fi
-            printf '%s\n' "$EXPORTED,$BASELINE_TS,$RCOUNT" > export/purge-tmp/${CLASS}.meta
-            echo "class=$CLASS baseline=$EXPORTED verified (min=$MIN_ID max=$MAX_ID, exported_at=$BASELINE_TS)"
+            printf '%s\n' "$BASELINE_TS,$RCOUNT" > "export/purge-tmp/${CLASS}.meta"
+            echo "class=$CLASS regrowth=$RCOUNT verified (since baseline $BASELINE_TS)"
           done
           # The stamp's manifest lists the archived regrowth files; the manual rebuild step reads it.
           OKEY=$(awk 'NR>1{c++} END{print c+0}' "$OM")
@@ -556,81 +535,42 @@ jobs:
               --endpoint-url "$R2_ENDPOINT" >/dev/null
           fi
           # bot_purge=rehearse: pass 1 ran in full against real data. In place of PASS 2,
-          # print the exact DELETE statement per class and per 3k-id slice with its id
-          # count, the click-table count expected after it, and the reconcile line the
-          # execute pass would check it against — and issue NO delete. The count beside
-          # each baseline slice runs the statement's own WHERE (id ANY + baseline cap +
-          # holds) read-only, so it also measures ids already gone via the >90d path.
-          # Cost note: the per-class residual counts are the same full-predicate counts
-          # the execute pass runs post-delete; keep the class list small if the 90-min
-          # job ceiling is a concern.
+          # print the exact regrowth DELETE statement per class with its expected count
+          # and reconcile line — and issue NO delete.
           if [ "$BOT_PURGE" = "rehearse" ]; then
             TABLE_NOW=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At -c "SELECT count(*) FROM zapply_analytics_clicks")
-            WDEL_SUM=0; WMISS_SUM=0; WREG_SUM=0
-            RECAP=export/rehearsal-summary.txt
-            echo "class,baseline_ids,would_delete,already_missing,regrowth_would_delete,expected_residual_after" > "$RECAP"
-            echo "REHEARSAL bot_purge=rehearse — pass 1 ran in full (archives manifest-verified, regrowth exported+archived, restore rehearsal passed). PASS 2 is REPLACED by the plan below: nothing is deleted."
+            [[ "$TABLE_NOW" =~ ^[0-9]+$ ]] || { echo "REFUSING: no table count read for rehearsal"; exit 1; }
+            WREG_SUM=0
+            RECAP="export/rehearsal-summary.txt"
+            echo "class,regrowth_would_delete,expected_residual_after" > "$RECAP"
+            echo "REHEARSAL bot_purge=rehearse — pass 1 ran in full (baseline manifest verified, regrowth exported+archived, restore rehearsal passed). PASS 2 is REPLACED by the plan below: nothing is deleted."
             echo "click table rows now: $TABLE_NOW"
             AFTER=$TABLE_NOW   # carried across classes: the deletes would run sequentially
             for CLASS in "${SELECTED[@]}"; do
-              IFS=, read -r EXPORTED BASELINE_TS RCOUNT < export/purge-tmp/${CLASS}.meta
+              IFS=, read -r BASELINE_TS RCOUNT < "export/purge-tmp/${CLASS}.meta"
               WHERE="${PRED[$CLASS]} AND $NOTHOLD"
-              WDEL=0; SLICE=0
-              echo "## class=$CLASS — baseline ids=$EXPORTED (exported_at=$BASELINE_TS), regrowth rows=$RCOUNT"
-              # split prints nothing to stdout — iterate the created files, not its output
-              # (the `$(split ...)` form never loops: caught by the rehearsal's own mock run).
-              # 3000 ids/statement: one statement = one argv element, Linux caps it at
-              # 131072 bytes (MAX_ARG_STRLEN) — the statements printed must be the ones
-              # pass 2 can actually exec (same chunking, same text).
-              split -l 3000 export/purge-tmp/${CLASS}.ids export/purge-tmp/${CLASS}.chunk_
-              for CHUNKFILE in export/purge-tmp/${CLASS}.chunk_*; do
-                SLICE=$((SLICE + 1))
-                K=$(grep -c . "$CHUNKFILE")
-                IDS=$(sed "s/^/'/; s/\$/'/" "$CHUNKFILE" | paste -sd, -)
-                W=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At -c "SELECT count(*) FROM zapply_analytics_clicks WHERE id = ANY(ARRAY[$IDS]::uuid[]) AND created_at <= '$BASELINE_TS' AND $NOTHOLD")
-                AFTER=$((AFTER - W)); WDEL=$((WDEL + W))
-                echo "-- slice $SLICE: $K ids, would delete $W (already gone via the >90d path: $((K - W))), click table expected after: $AFTER"
-                echo "WITH d AS (DELETE FROM zapply_analytics_clicks WHERE id = ANY(ARRAY[$IDS]::uuid[]) AND created_at <= '$BASELINE_TS' AND $NOTHOLD RETURNING 1) SELECT count(*) FROM d;"
-                rm -f "$CHUNKFILE"
-              done
+              echo "## class=$CLASS — regrowth rows=$RCOUNT (since baseline $BASELINE_TS)"
               if [ "$RCOUNT" -gt 0 ]; then
                 AFTER=$((AFTER - RCOUNT)); WREG_SUM=$((WREG_SUM + RCOUNT))
-                echo "-- regrowth delete (one slice; upper bound = this run's own export ts $RT_TS):"
+                echo "-- regrowth delete (one slice; upper bound = this run's own export ts $RT_TS; click table expected after: $AFTER):"
                 echo "WITH d AS (DELETE FROM zapply_analytics_clicks WHERE $WHERE AND created_at > '$BASELINE_TS' AND created_at <= '$RT_TS' RETURNING 1) SELECT count(*) FROM d;  -- expect $RCOUNT; checked line: RECONCILE FAILED for $CLASS regrowth unless RDEL == RCOUNT"
               fi
               RESIDUAL=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At -c "SELECT count(*) FROM zapply_analytics_clicks WHERE $WHERE")
-              echo "-- reconcile row it would append: $CLASS,$EXPORTED,$WDEL,$((EXPORTED - WDEL)),$RCOUNT,$RCOUNT,$((RESIDUAL - WDEL - RCOUNT))  (columns: class,baseline_exported,baseline_deleted,already_missing,regrowth_exported,regrowth_deleted,residual_after)"
-              echo "$CLASS,$EXPORTED,$WDEL,$((EXPORTED - WDEL)),$RCOUNT,$((RESIDUAL - WDEL - RCOUNT))" >> "$RECAP"
-              WDEL_SUM=$((WDEL_SUM + WDEL)); WMISS_SUM=$((WMISS_SUM + EXPORTED - WDEL))
-              rm -f export/purge-tmp/${CLASS}.csv export/purge-tmp/${CLASS}.ids export/purge-tmp/${CLASS}.meta
+              [[ "$RESIDUAL" =~ ^[0-9]+$ ]] || { echo "REFUSING: no residual count read for $CLASS in rehearsal"; exit 1; }
+              echo "-- reconcile row it would append: $CLASS,$RCOUNT,$RCOUNT,$((RESIDUAL - RCOUNT))  (columns: class,regrowth_exported,regrowth_deleted,residual_after)"
+              echo "$CLASS,$RCOUNT,$((RESIDUAL - RCOUNT))" >> "$RECAP"
+              rm -f "export/purge-tmp/${CLASS}.meta"
             done
-            echo "rehearsal totals: would delete $((WDEL_SUM + WREG_SUM)) rows ($WMISS_SUM baseline ids already gone)"
+            rmdir export/purge-tmp 2>/dev/null || true
+            echo "rehearsal totals: would delete $WREG_SUM regrowth rows"
             echo "REHEARSAL COMPLETE: 0 rows deleted"
             exit 0
           fi
-          # PASS 2 — deletes (archives verified, aggregate already written)
-          DELETED_SUM=0; MISSING_SUM=0
+          # PASS 2 — regrowth deletes only (regrowth archive + restore rehearsal already verified)
+          DELETED_SUM=0
           for CLASS in "${SELECTED[@]}"; do
-            IFS=, read -r EXPORTED BASELINE_TS RCOUNT < export/purge-tmp/${CLASS}.meta
+            IFS=, read -r BASELINE_TS RCOUNT < "export/purge-tmp/${CLASS}.meta"
             WHERE="${PRED[$CLASS]} AND $NOTHOLD"
-            echo "class=$CLASS baseline=$EXPORTED rows — deleting by exported id"
-            DELETED=0
-            # split prints nothing to stdout — iterate the created files, not its output
-            # (the `$(split ...)` form never loops: found by the rehearse mock run 2026-11-29;
-            # a dispatch with the old form would silently delete no baseline ids).
-            # 3000 ids per statement: one statement is ONE argv element and Linux caps a
-            # single argument at 131072 bytes (MAX_ARG_STRLEN) — 10k ids ≈ 400KB hit
-            # E2BIG "Argument list too long" on every exec. 3000 ids ≈ 117KB, safe.
-            split -l 3000 export/purge-tmp/${CLASS}.ids export/purge-tmp/${CLASS}.chunk_
-            for CHUNKFILE in export/purge-tmp/${CLASS}.chunk_*; do
-              IDS=$(sed "s/^/'/; s/\$/'/" "$CHUNKFILE" | paste -sd, -)
-              DEL=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
-                -c "WITH d AS (DELETE FROM zapply_analytics_clicks WHERE id = ANY(ARRAY[$IDS]::uuid[]) AND created_at <= '$BASELINE_TS' AND $NOTHOLD RETURNING 1) SELECT count(*) FROM d")
-              [[ "$DEL" =~ ^[0-9]+$ ]] || { echo "RECONCILE FAILED for $CLASS: no count from a baseline-id delete"; exit 1; }
-              DELETED=$((DELETED + DEL))
-              rm -f "$CHUNKFILE"
-            done
-            echo "  class=$CLASS baseline ids deleted=$DELETED already_missing=$((EXPORTED - DELETED))"
             RDEL=0; REXP=0
             if [ "$RCOUNT" -gt 0 ]; then
               RDEL=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
@@ -646,18 +586,17 @@ jobs:
             RESIDUAL=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
               -c "SELECT count(*) FROM zapply_analytics_clicks WHERE $WHERE")
             [[ "$RESIDUAL" =~ ^[0-9]+$ ]] || { echo "RECONCILE FAILED for $CLASS: no residual count read"; exit 1; }
-            echo "$CLASS,$EXPORTED,$DELETED,$((EXPORTED - DELETED)),$REXP,$RDEL,$RESIDUAL" >> export/reconcile.csv
-            DELETED_SUM=$((DELETED_SUM + DELETED + RDEL))
-            MISSING_SUM=$((MISSING_SUM + EXPORTED - DELETED))
-            rm -f export/purge-tmp/${CLASS}.csv export/purge-tmp/${CLASS}.ids export/purge-tmp/${CLASS}.meta
+            echo "$CLASS,$REXP,$RDEL,$RESIDUAL" >> export/reconcile.csv
+            DELETED_SUM=$((DELETED_SUM + RDEL))
+            rm -f "export/purge-tmp/${CLASS}.meta"
           done
           rmdir export/purge-tmp 2>/dev/null || true
-          { echo "## Bot-class purge reconcile (baseline $STAMP, ongoing archive ${RT_STAMP})"
+          { echo "## Bot-class purge reconcile (regrowth-only since baseline $STAMP, ongoing archive ${RT_STAMP})"
             cat export/reconcile.csv
-            echo "already_missing = archived ids already gone via the expired-class path (>90d); residual_after = rows matching class predicate post-purge (post-timestamp inserts only)"
+            echo "residual_after = rows matching class predicate post-purge (post-timestamp inserts only; baseline-id pass retired 2026-12-12)"
           } > export/reconcile.txt
           cat export/reconcile.txt
-          echo "pass 2 complete"
+          echo "pass 2 complete (regrowth deleted=$DELETED_SUM)"
         env:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
