@@ -203,21 +203,6 @@ jobs:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
         run: node scripts/publish-sjd-serve-count.js
-      - name: Commit and push metrics
-        if: success() && steps.r2fetch.outputs.pipeline_fresh == 'true'
-        run: |
-          git config user.email "bot@zapplyjobs.com"
-          git config user.name "Metrics Bot"
-          git add .github/data/canada-tech-summary.json .github/data/bridge-metrics.json .github/data/bridge-metrics-history.jsonl || exit 0
-          git diff --cached --quiet && { echo "No changes to commit"; exit 0; }
-          git commit -m "chore: update metrics [skip ci]"
-          for i in 1 2 3; do
-            git stash --include-untracked
-            git pull --rebase --strategy-option=theirs origin main
-            git push && break
-            echo "Push attempt $i failed, retrying in 5s..."
-            sleep 5
-          done
       - name: Upload dashboard data to R2 (INF-R2-GITCUTOVER-1)
         if: success()
         continue-on-error: true
