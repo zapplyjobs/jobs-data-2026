@@ -18,6 +18,7 @@ jobs:
           fetch-depth: 1
           submodules: recursive  # INF-DEPRESOLUTION-ANALYZER-1: the dep-resolution check walks processing submodule scripts
           token: ${{ secrets.GH_PAT }}
+          persist-credentials: false
 
       - name: Install transcrypt (vendored action — immune to raw-CDN 429s, INF-TRANSCRYPT-ACTION-1)
         uses: zapplyjobs/.github/actions/setup-transcrypt@afcb5f41ec28fe10cefcf421fc455d0d89588b1f
