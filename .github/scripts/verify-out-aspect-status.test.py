@@ -552,7 +552,7 @@ class DiscordVerifierAlarmClassesTest(unittest.TestCase):
     (routingErrors = routing_state_mismatch, degreeInvariant = degree_invariant) must be
     counted by name in CONTENT-CRITICAL, not ride the unnamed hasCriticalIssues fallback."""
 
-    def _run(self, critical_counts, has_critical, sidecar=None):
+    def _run(self, critical_counts, has_critical, sidecar=None, prev_hist_loc=None):
         posts = [dict(status="completed", conclusion="success",
                       createdAt=f"2026-11-25T10:0{i}:30Z", updatedAt=f"2026-11-25T10:0{i}:40Z",
                       event="schedule") for i in range(4)]
@@ -563,16 +563,20 @@ class DiscordVerifierAlarmClassesTest(unittest.TestCase):
         if sidecar is not None:
             art["alarmClasses"] = {"degree_invariant": {"recent": 0, "historical": 0, "unverified": 0,
                                                         "sidecar": sidecar}}
+        prev_aspect = None
+        if prev_hist_loc is not None:
+            prev_aspect = {"rider_state": {"discord_conformance": {"historical_location_errors": prev_hist_loc,
+                                                                    "last_receipt_audit_at": "2026-11-25T11:00:00+00:00"}}}
         voas._runs_full = lambda repo, workflow, limit, fields="status,conclusion,createdAt,updatedAt,event": {
             ("zapplyjobs/jobs-data-2026", "post-to-discord.yml"): posts,
             ("zapplyjobs/jobs-aggregator-private", "fetch-jobs.yml"): fetches,
         }.get((repo, workflow), [])
-        voas._r2_json = lambda key: art if key == "data/discord-verification.json" else None
+        voas._r2_json = lambda key: art if key == "data/discord-verification.json" else (
+            prev_aspect if key == "data/out-aspect-status.json" else None)
         voas._supabase_metric = lambda key: None
-        voas.proxy_json = lambda path: None
+        voas.proxy_json = lambda path: prev_aspect if path == "out-aspect-status.json" else None
         voas.NOW = datetime.datetime(2026, 11, 25, 12, 0, tzinfo=datetime.timezone.utc)
         return voas.c_discord_conformance()
-
     def test_degree_invariant_violations_are_counted_by_name(self):
         status, ev, _ = self._run({"degreeInvariant": 2, "routingErrors": 0}, True)
         self.assertEqual(status, "RED")
@@ -610,6 +614,32 @@ class DiscordVerifierAlarmClassesTest(unittest.TestCase):
                                            "failedFiles": 0, "measured": "full"})
         self.assertEqual(status, "GREEN")
         self.assertNotIn("degree invariant", ev)
+
+    def test_recent_and_structural_location_errors_are_red(self):
+        st1, ev1, _ = self._run({"recentLocationErrors": 1, "structuralLocationErrors": 0, "historicalLocationErrors": 0}, True)
+        self.assertEqual(st1, "RED")
+        self.assertIn("CONTENT-CRITICAL: 1", ev1)
+        st2, ev2, _ = self._run({"recentLocationErrors": 0, "structuralLocationErrors": 1, "historicalLocationErrors": 0}, True)
+        self.assertEqual(st2, "RED")
+        self.assertIn("CONTENT-CRITICAL: 1", ev2)
+
+    def test_steady_historical_location_error_resets_to_green(self):
+        st, ev, _ = self._run({"recentLocationErrors": 0, "structuralLocationErrors": 0, "historicalLocationErrors": 1}, False, prev_hist_loc=1)
+        self.assertEqual(st, "GREEN")
+        self.assertNotIn("CONTENT-CRITICAL", ev)
+
+    def test_growing_or_recurring_historical_location_errors_are_yellow(self):
+        st_grow, ev_grow, _ = self._run({"recentLocationErrors": 0, "structuralLocationErrors": 0, "historicalLocationErrors": 1}, False, prev_hist_loc=0)
+        self.assertEqual(st_grow, "YELLOW")
+        self.assertIn("historical location errors grew (0 -> 1)", ev_grow)
+        st_rec, ev_rec, _ = self._run({"recentLocationErrors": 0, "structuralLocationErrors": 0, "historicalLocationErrors": 3}, False, prev_hist_loc=3)
+        self.assertEqual(st_rec, "YELLOW")
+        self.assertIn("historical location errors recurring (3 in audit window >= 3)", ev_rec)
+
+    def test_legacy_unsplit_location_error_stays_red(self):
+        st, ev, _ = self._run({"locationErrors": 1}, False)
+        self.assertEqual(st, "RED")
+        self.assertIn("CONTENT-CRITICAL: 1", ev)
 
 
 class HcFloorChainTest(unittest.TestCase):

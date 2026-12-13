@@ -1171,18 +1171,27 @@ def c_discord_conformance():
                 miss_windows += 1
     # REPOST + CONTENT-CRITICAL + artifact freshness (post-linked only).
     art = _r2_json("data/discord-verification.json")
-    reposts = content_crit = 0
+    reposts = content_crit = hist_loc = 0
     art_note = "artifact unreadable"
     if isinstance(art, dict):
         cc = art.get("criticalIssuesCount") or {}
         reposts = cc.get("recentSameIdReposts") or 0
+        # OUT D3 (2026-12-12): dual-severity location alerting.
+        # Recent (<24h) and structural (missing-field on job embed) location errors stay RED;
+        # historical unspecified-location errors route to the low-traffic YELLOW recurrence guard below.
+        if "recentLocationErrors" in cc or "structuralLocationErrors" in cc:
+            loc_crit = (cc.get("recentLocationErrors") or 0) + (cc.get("structuralLocationErrors") or 0)
+            hist_loc = cc.get("historicalLocationErrors") or 0
+        else:
+            loc_crit = cc.get("locationErrors") or 0
+            hist_loc = 0
         # routingErrors = routing_state_mismatch, degreeInvariant = degree_invariant
         # (OUT-DISCORD-VERIFIER-BLINDSPOT-1 leg b): counted by name, never via the fallback.
-        content_keys = ("locationErrors", "injectionErrors", "routingErrors", "degreeInvariant")
-        content_crit = sum(cc.get(k) or 0 for k in content_keys) \
-                      + (1 if art.get("hasCriticalIssues") and not (reposts or any(cc.get(k) for k in content_keys)) else 0)
+        other_keys = ("injectionErrors", "routingErrors", "degreeInvariant")
+        other_crit = sum(cc.get(k) or 0 for k in other_keys)
+        content_crit = loc_crit + other_crit \
+                      + (1 if art.get("hasCriticalIssues") and not (reposts or loc_crit or other_crit) else 0)
         art_note = f"artifact {art.get('timestamp', '?')}"
-    # Degree invariant measurement state (OUT-DISCORD-VERIFIER-BLINDSPOT-1 leg b). 0 violations
     # on an unreadable or partly unreadable sidecar is not a measurement: unmeasured is never green.
     deg_side = None
     if isinstance(art, dict):
@@ -1226,6 +1235,11 @@ def c_discord_conformance():
         reds.append(f"REPOST: {reposts} sameIdReposts")
     if content_crit:
         reds.append(f"CONTENT-CRITICAL: {content_crit}")
+    prev_hist_loc = prev_rider.get("historical_location_errors")
+    if hist_loc >= 3:
+        ylows.append(f"historical location errors recurring ({hist_loc} in audit window >= 3)")
+    elif isinstance(prev_hist_loc, int) and hist_loc > prev_hist_loc:
+        ylows.append(f"historical location errors grew ({prev_hist_loc} -> {hist_loc})")
     if isinstance(deg_side, dict):
         if deg_side.get("source") == "unreachable":
             ylows.append(f"degree invariant unmeasured: sidecar unreachable ({deg_side.get('reason', 'no reason')})")
@@ -1266,6 +1280,7 @@ def c_discord_conformance():
         "events": len(win_posts), "late": lates, "very_late": very_lates,
         "miss_windows": miss_windows, "max_gap_min": round(max_gap, 1),
         "repost": reposts, "route_err": route_err, "content_critical": content_crit,
+        "historical_location_errors": hist_loc,
         "p50_latency_min": round(p50, 1) if p50 is not None else None,
         "artifact": art_note, "fetch_runs_read": fetch_read_ok,
         "last_receipt_audit_at": last_audit,
