@@ -26,10 +26,10 @@
   },
   "expected_visibility": {
     "jobs-aggregator-engine": "public",
-    "job-board-aggregator": "public",
-    "job-board-consumer": "public",
-    "job-board-processing": "public",
-    "job-board-shared": "public",
+    "job-board-aggregator": "private",
+    "job-board-consumer": "private",
+    "job-board-processing": "private",
+    "job-board-shared": "private",
     "jobs-data-2026": "public",
     "resume-samples-2026": "public",
     "interview-handbook-2026": "public",
@@ -44,29 +44,8 @@
     "underclassmen-internships": true,
     "Research-Internships-for-Undergraduates": true
   },
-  "visibility_waivers": {
-    "job-board-shared": {
-      "expected_during_waiver": "public",
-      "reason": "Option 1 private-flip cutover in progress (2026-12-13)"
-    },
-    "job-board-consumer": {
-      "expected_during_waiver": "public",
-      "reason": "Option 1 private-flip cutover in progress (2026-12-13)"
-    },
-    "job-board-aggregator": {
-      "expected_during_waiver": "public",
-      "reason": "Option 1 private-flip cutover in progress (2026-12-13)"
-    },
-    "job-board-processing": {
-      "expected_during_waiver": "public",
-      "reason": "Option 1 private-flip cutover in progress (2026-12-13)"
-    }
-  },
+  "visibility_waivers": {},
   "ruleset_exemptions": {
-    "jobs-data-2026": {
-      "until": "gated-push migration exists for the wave-push producers (push-with-retry adoption); re-evaluate at that migration",
-      "reason": "A341 round-two F1: jobs-data-2026 takes UNGATED wave pushes ~every 10 min \u2014 a guard required-status-checks ruleset here would reject every wave push and break production (INF board archive: 'required-check flips there would BREAK the pipeline - do not flip'). The lead deferred the manual ruleset POST for the same reason. Designated state: NO guard-required-main ruleset here; a ruleset appearing is a HIGH ruleset-exemption-violated finding and auto-add refuses this repo by construction."
-    },
     "job-board-shared": {
       "until": "permanent while private-submodule runner-gate model stands",
       "reason": "Option 1 (2026-12-13): private submodule CI moved to public runner gate.yml + local land.sh gates; submodule ci-gate/repo-guard dispatch-only to keep private Actions minutes near zero."
