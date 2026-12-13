@@ -11,7 +11,7 @@ permissions:
 jobs:
   gate:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -74,3 +74,25 @@ jobs:
 
       - name: Dependency-resolution check (INF-DEPRESOLUTION-ANALYZER-1 — blocks the silent-missing-module class)
         run: python3 .github/scripts/dep-resolution-check.py
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '20'
+
+      - name: Test processing submodule (full suite + audit + syntax)
+        working-directory: .github/scripts/processing
+        run: |
+          mkdir -p .github/data
+          npm ci
+          npm audit --omit=dev --audit-level=high
+          npm test
+          find . -name '*.js' -not -path './node_modules/*' -print0 | xargs -0 -n1 node --check
+
+      - name: Test shared submodule (syntax + critical files)
+        working-directory: .github/scripts/shared
+        run: |
+          find . -name '*.js' -not -path './node_modules/*' -print0 | xargs -0 -n1 node --check
+          for f in tools/r2-loader.js tools/supply-health-check.js; do
+            test -f "$f"
+          done
+          echo "PASS: shared submodule checks passed"

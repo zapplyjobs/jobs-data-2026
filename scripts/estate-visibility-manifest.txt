@@ -1,8 +1,8 @@
 {
   "_meta": {
-    "format": "estate-visibility-manifest v1 — JSON payload in a .txt file: *.json is transcrypt filter=crypt in this repo (ciphertext without the unlock step); .txt ships plaintext, per the org-malware-rescan-allowlist.txt precedent",
+    "format": "estate-visibility-manifest v1 \u2014 JSON payload in a .txt file: *.json is transcrypt filter=crypt in this repo (ciphertext without the unlock step); .txt ships plaintext, per the org-malware-rescan-allowlist.txt precedent",
     "generated": "2026-11-14",
-    "source": "operator-verified live estate visibility (A341 lead ground truth, 2026-11-14); live API probe was unavailable during the visibility-flip lock — the scanner reconciles this baseline against live state on every run, so any wrong row surfaces as a finding rather than being silently absorbed",
+    "source": "operator-verified live estate visibility (A341 lead ground truth, 2026-11-14); live API probe was unavailable during the visibility-flip lock \u2014 the scanner reconciles this baseline against live state on every run, so any wrong row surfaces as a finding rather than being silently absorbed",
     "scope": "the 11-repo estate (6 code + 5 content). The 15 board repos (Internships-2027 etc.) are product, out of scope. Scanning never enumerates the org: it probes exactly these named repos.",
     "policy": "code-repo visibility fixes are estate-ops decisions (escalate, never auto-flip). Content repos are record-only by design. README auto-stub applies to public code repos only; content repos carry product branding legitimately."
   },
@@ -44,11 +44,44 @@
     "underclassmen-internships": true,
     "Research-Internships-for-Undergraduates": true
   },
-  "visibility_waivers": {},
+  "visibility_waivers": {
+    "job-board-shared": {
+      "expected_during_waiver": "public",
+      "reason": "Option 1 private-flip cutover in progress (2026-12-13)"
+    },
+    "job-board-consumer": {
+      "expected_during_waiver": "public",
+      "reason": "Option 1 private-flip cutover in progress (2026-12-13)"
+    },
+    "job-board-aggregator": {
+      "expected_during_waiver": "public",
+      "reason": "Option 1 private-flip cutover in progress (2026-12-13)"
+    },
+    "job-board-processing": {
+      "expected_during_waiver": "public",
+      "reason": "Option 1 private-flip cutover in progress (2026-12-13)"
+    }
+  },
   "ruleset_exemptions": {
     "jobs-data-2026": {
       "until": "gated-push migration exists for the wave-push producers (push-with-retry adoption); re-evaluate at that migration",
-      "reason": "A341 round-two F1: jobs-data-2026 takes UNGATED wave pushes ~every 10 min — a guard required-status-checks ruleset here would reject every wave push and break production (INF board archive: 'required-check flips there would BREAK the pipeline - do not flip'). The lead deferred the manual ruleset POST for the same reason. Designated state: NO guard-required-main ruleset here; a ruleset appearing is a HIGH ruleset-exemption-violated finding and auto-add refuses this repo by construction."
+      "reason": "A341 round-two F1: jobs-data-2026 takes UNGATED wave pushes ~every 10 min \u2014 a guard required-status-checks ruleset here would reject every wave push and break production (INF board archive: 'required-check flips there would BREAK the pipeline - do not flip'). The lead deferred the manual ruleset POST for the same reason. Designated state: NO guard-required-main ruleset here; a ruleset appearing is a HIGH ruleset-exemption-violated finding and auto-add refuses this repo by construction."
+    },
+    "job-board-shared": {
+      "until": "permanent while private-submodule runner-gate model stands",
+      "reason": "Option 1 (2026-12-13): private submodule CI moved to public runner gate.yml + local land.sh gates; submodule ci-gate/repo-guard dispatch-only to keep private Actions minutes near zero."
+    },
+    "job-board-consumer": {
+      "until": "permanent while private-submodule runner-gate model stands",
+      "reason": "Option 1 (2026-12-13): private submodule CI moved to public runner gate.yml + local land.sh gates; submodule ci-gate/repo-guard dispatch-only to keep private Actions minutes near zero."
+    },
+    "job-board-aggregator": {
+      "until": "permanent while private-submodule runner-gate model stands",
+      "reason": "Option 1 (2026-12-13): private submodule CI moved to public runner gate.yml + local land.sh gates; submodule ci-gate/repo-guard dispatch-only to keep private Actions minutes near zero."
+    },
+    "job-board-processing": {
+      "until": "permanent while private-submodule runner-gate model stands",
+      "reason": "Option 1 (2026-12-13): private submodule CI moved to public runner gate.yml + local land.sh gates; submodule ci-gate/repo-guard dispatch-only to keep private Actions minutes near zero."
     }
   }
 }
