@@ -71,7 +71,7 @@ jobs:
           for k, v in d['aspects'].items():
               counts[v['status']] = counts.get(v['status'], 0) + 1
               lines.append(f"- **{k}**: {v['status']} — {v['evidence']}")
-          lines.append(f"\n**Summary: {counts}** (content_quality + coordination are narrative in STATE_OUT, not grid)")
+          lines.append(f"\n**Summary: {counts}**")
           summary = "\n".join(lines) + "\n"
           print(summary)
           gss = os.environ.get('GITHUB_STEP_SUMMARY')
