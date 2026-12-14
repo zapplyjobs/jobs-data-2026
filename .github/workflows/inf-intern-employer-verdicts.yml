@@ -25,6 +25,15 @@ on:
         required: false
         default: "data/all_jobs.json"
         type: string
+      selftest:
+        description: "none = real run; fail = planted failure; timeout = planted 3-minute timeout (both post a [SELFTEST] alert)"
+        required: false
+        default: "none"
+        type: choice
+        options:
+          - none
+          - fail
+          - timeout
 
 permissions:
   contents: read
@@ -36,7 +45,7 @@ concurrency:
 jobs:
   verdicts:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: ${{ inputs.selftest == 'timeout' && 3 || 25 }}
     steps:
       - name: Validate inputs
         env:
@@ -46,6 +55,15 @@ jobs:
           case "$MODE" in publish|dry_run) ;; *) echo "::error::mode must be publish|dry_run, got: $MODE"; exit 1 ;; esac
           [[ "$POOL_KEY" =~ ^data/[A-Za-z0-9._/-]+\.json$ ]] || { echo "::error::pool_key must be a data/*.json key, got: $POOL_KEY"; exit 1; }
           echo "mode=$MODE pool=$POOL_KEY"
+
+      - name: Selftest stall (planted timeout)
+        if: inputs.selftest == 'timeout'
+        run: sleep 600
+      - name: Selftest fail (planted failure)
+        if: inputs.selftest == 'fail'
+        run: |
+          echo "::error::planted failure (selftest=fail)"
+          exit 1
 
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -85,14 +103,21 @@ jobs:
           tail -n 5 run.log
           jq '.summary' summary.json | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Notify #pipeline-alert on failure
-        if: failure()
+      - name: Notify #pipeline-alert on failure or timeout
+        if: always()
         env:
           DISCORD_TEAM_TOKEN: ${{ secrets.DISCORD_TEAM_TOKEN }}
           DISCORD_PIPELINE_ALERT_CHANNEL_ID: ${{ secrets.DISCORD_PIPELINE_ALERT_CHANNEL_ID }}
+          JOB_STATUS: ${{ job.status }}
+          SELFTEST: ${{ inputs.selftest || 'none' }}
         run: |
-          BODY=$(jq -n --arg t "[intern-verdicts] Run FAILED at $(date -u '+%Y-%m-%dT%H:%M:%SZ') — last-good verdict file stands; 48h fail-open clock running — see ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" '{content: $t}')
-          curl -s -X POST "https://discord.com/api/v10/channels/${DISCORD_PIPELINE_ALERT_CHANNEL_ID}/messages" \
+          set -uo pipefail
+          if [ "$JOB_STATUS" = "success" ]; then exit 0; fi
+          PREFIX=""
+          if [ "$SELFTEST" != "none" ]; then PREFIX="[SELFTEST] "; fi
+          BODY=$(jq -n --arg t "${PREFIX}[intern-verdicts] Run ${JOB_STATUS} at $(date -u '+%Y-%m-%dT%H:%M:%SZ') — last-good verdict file stands; the 48h fail-open clock is running — see ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" '{content: $t}')
+          HTTP=$(curl -s -o "$RUNNER_TEMP/discord_resp.json" -w '%{http_code}' -X POST "https://discord.com/api/v10/channels/${DISCORD_PIPELINE_ALERT_CHANNEL_ID}/messages" \
             -H "Authorization: Bot ${DISCORD_TEAM_TOKEN}" \
             -H "Content-Type: application/json" \
-            -d "$BODY" | jq -r '.id // "post-failed"' > /dev/null
+            -d "$BODY")
+          echo "discord http=${HTTP} message_id=$(jq -r '.id // .message // "no-id"' "$RUNNER_TEMP/discord_resp.json" 2>/dev/null)"
