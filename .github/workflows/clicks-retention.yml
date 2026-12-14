@@ -710,7 +710,11 @@ jobs:
           TRUTH=$((ARCH_B + ARCH_R))
           # The table is created here, not by any scheduled run (cut 2026-12-08): it may not exist yet.
           psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \
-            -c "CREATE TABLE IF NOT EXISTS public.clicks_bot_daily (date date, source text, traffic_class text, clicks bigint, CONSTRAINT clicks_bot_daily_uk UNIQUE (date, source, traffic_class))"
+            -c "BEGIN" \
+            -c "CREATE TABLE IF NOT EXISTS public.clicks_bot_daily (date date, source text, traffic_class text, clicks bigint, CONSTRAINT clicks_bot_daily_uk UNIQUE (date, source, traffic_class))" \
+            -c "ALTER TABLE public.clicks_bot_daily ENABLE ROW LEVEL SECURITY" \
+            -c "REVOKE ALL PRIVILEGES ON public.clicks_bot_daily FROM PUBLIC, anon, authenticated" \
+            -c "COMMIT"
           TABLE_BEFORE=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At -c "SELECT coalesce(sum(clicks),0) FROM public.clicks_bot_daily")
           [[ "$TABLE_BEFORE" =~ ^[0-9]+$ ]] || { echo "REFUSING: no table sum read — rebuild stops before any write"; exit 1; }
           REBUILD_OUT=$(psqlq "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At \

@@ -71,6 +71,7 @@ jobs:
         run: cd .github/scripts/processing && npm install
 
       - name: Download data from R2
+        id: r2_download
         # INF-PGDIAG-FOLD-1 (F2 class instance 3): continue-on-error removed -
         # a swallowed transfer failure made the alert family silently analyze
         # absent/stale data. Per-file outcome gating via downloadRawStrict:
@@ -216,6 +217,7 @@ jobs:
           node scripts/fetch-jobs-dispatch-liveness.js --selftest
           node scripts/fetch-jobs-dispatch-liveness.js
       - name: Upload to R2 (Phase 1 cleanup — removed redundant git commits)
+        id: r2_upload
         if: always()  # CRITICAL: upload alert JSON EVEN when checks fail — the JSON CONTAINS the failures (that's its purpose). if:success() caused the structured alert data to go stale DURING incidents (when it's most needed).
         # INF-PGDIAG-FOLD-1: continue-on-error removed - the uploader is
         # fail-closed on canonical R2 writes, so a swallowed step flag would
@@ -228,3 +230,17 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: node scripts/upload-dashboard-data-to-r2.js pipeline-alert.json pipeline-alert-history.jsonl checks-registry.json dev-change-watch-state.json partial-sources-streak-state.json tier-a-source-coverage.json  # INF-CHECKS-REGISTRY-1: +checks-registry.json (full catalog for the /alerts tab)
+
+      - name: Out-of-band Discord alert on R2 transfer failure (INF-R2ALERT-OUTOFBAND-FROM-ENR-1)
+        if: always() && (steps.r2_download.outcome == 'failure' || steps.r2_upload.outcome == 'failure')
+        env:
+          DISCORD_TEAM_TOKEN: ${{ secrets.DISCORD_TEAM_TOKEN }}
+          DISCORD_PIPELINE_ALERT_CHANNEL_ID: ${{ secrets.DISCORD_PIPELINE_ALERT_CHANNEL_ID }}
+          DL_OUTCOME: ${{ steps.r2_download.outcome }}
+          UL_OUTCOME: ${{ steps.r2_upload.outcome }}
+        run: |
+          BODY=$(jq -n --arg t "[pipeline-alert] R2 transfer FAILED (download=${DL_OUTCOME}, upload=${UL_OUTCOME}) at $(date -u '+%Y-%m-%dT%H:%M:%SZ') — monitoring may be blind until R2 auth/reachability recovers — see ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" '{content: $t}')
+          curl -s -X POST "https://discord.com/api/v10/channels/${DISCORD_PIPELINE_ALERT_CHANNEL_ID}/messages" \
+            -H "Authorization: Bot ${DISCORD_TEAM_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$BODY" | jq -r '.id // "post-failed"' > /dev/null
