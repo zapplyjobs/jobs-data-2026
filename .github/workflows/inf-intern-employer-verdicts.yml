@@ -1,0 +1,98 @@
+name: INF Intern Employer Verdicts
+
+# INF-INTERN-EMPLOYER-VERDICTS-1 — employer-side liveness verdicts for DB-inactive served
+# internships (consumer: OUT-INTERN-GATE-BUILD-1 via scripts/lib/sjd-liveness.js).
+# RULINGS.md 2026-12-12 OUT: 12h refresh cadence paired with 48h fail-open staleness guard.
+# Reads pre-gate data/all_jobs.json with produce-sjd-jobs.js exact scope predicate (plus
+# re-verifies previously confirmed-closed IDs still in scope so DB re-activations cannot flap),
+# joins Supabase is_active=false, verifies at employers, publishes data/intern-employer-verdicts.json.
+
+on:
+  schedule:
+    - cron: '0 */12 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "publish = full cycle + R2 upload; dry_run = full checks, NO R2 write"
+        required: false
+        default: "publish"
+        type: choice
+        options:
+          - publish
+          - dry_run
+      pool_key:
+        description: "R2 pre-gate pool key (default data/all_jobs.json)"
+        required: false
+        default: "data/all_jobs.json"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: inf-intern-employer-verdicts
+  cancel-in-progress: false
+
+jobs:
+  verdicts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Validate inputs
+        env:
+          MODE: ${{ github.event_name == 'schedule' && 'publish' || (inputs.mode || 'publish') }}
+          POOL_KEY: ${{ inputs.pool_key || 'data/all_jobs.json' }}
+        run: |
+          case "$MODE" in publish|dry_run) ;; *) echo "::error::mode must be publish|dry_run, got: $MODE"; exit 1 ;; esac
+          [[ "$POOL_KEY" =~ ^data/[A-Za-z0-9._/-]+\.json$ ]] || { echo "::error::pool_key must be a data/*.json key, got: $POOL_KEY"; exit 1; }
+          echo "mode=$MODE pool=$POOL_KEY"
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.x'
+
+      - name: Install boto3
+        run: pip install -q boto3
+
+      - name: Self-test (offline deterministic tests)
+        run: python3 scripts/inf-intern-employer-verdicts.py --self-test
+
+      - name: Run verdict cycle
+        env:
+          MODE: ${{ github.event_name == 'schedule' && 'publish' || (inputs.mode || 'publish') }}
+          POOL_KEY: ${{ inputs.pool_key || 'data/all_jobs.json' }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          DATA_PROXY_TOKEN: ${{ secrets.DATA_PROXY_TOKEN }}
+        run: |
+          set -euo pipefail
+          ARGS="--publish"
+          if [ "$MODE" = "dry_run" ]; then ARGS="--dry-run"; fi
+          if ! python3 scripts/inf-intern-employer-verdicts.py "$ARGS" --pool-key "$POOL_KEY" > summary.json 2> run.log; then
+            tail -n 30 run.log >&2 || true
+            exit 1
+          fi
+          tail -n 5 run.log
+          jq '.summary' summary.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Notify #pipeline-alert on failure
+        if: failure()
+        env:
+          DISCORD_TEAM_TOKEN: ${{ secrets.DISCORD_TEAM_TOKEN }}
+          DISCORD_PIPELINE_ALERT_CHANNEL_ID: ${{ secrets.DISCORD_PIPELINE_ALERT_CHANNEL_ID }}
+        run: |
+          BODY=$(jq -n --arg t "[intern-verdicts] Run FAILED at $(date -u '+%Y-%m-%dT%H:%M:%SZ') — last-good verdict file stands; 48h fail-open clock running — see ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" '{content: $t}')
+          curl -s -X POST "https://discord.com/api/v10/channels/${DISCORD_PIPELINE_ALERT_CHANNEL_ID}/messages" \
+            -H "Authorization: Bot ${DISCORD_TEAM_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$BODY" | jq -r '.id // "post-failed"' > /dev/null
