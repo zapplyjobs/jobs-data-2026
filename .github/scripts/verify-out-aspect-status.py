@@ -245,6 +245,17 @@ def c_data_quality():
                     elif age_h <= 48: issues.append(("ok", f"liveness guard armed: fresh {age_h:.1f}h, DB-dead drops {frac*100:.0f}% ({dropped}/{matched})"))
             except TypeError:
                 issues.append(("warn", "liveness guard metric fields unreadable (type drift)"))
+            ft_dead_rem = lg.get("full_time_db_dead_remaining")
+            if isinstance(ft_dead_rem, (int, float)) and not isinstance(ft_dead_rem, bool) and ft_dead_rem > 0:
+                issues.append(("red", f"sjd full-time DB-dead remaining {int(ft_dead_rem)} (>0)"))
+            v_status = lg.get("internship_verdicts_status")
+            v_age = lg.get("internship_verdicts_age_h")
+            if v_status is not None:
+                if v_status != "active":
+                    issues.append(("warn", f"internship verdicts fail-open (status={v_status}, age={v_age}h — INF-INTERN-EMPLOYER-VERDICTS-1)"))
+                elif isinstance(v_age, (int, float)) and not isinstance(v_age, bool) and v_age >= 24:
+                    rem = max(0.0, 48.0 - float(v_age))
+                    issues.append(("warn", f"internship verdicts aging ({float(v_age):.1f}h/48h; {rem:.1f}h to fail-open — INF-INTERN-EMPLOYER-VERDICTS-1)"))
         except (TypeError, ValueError):
             issues.append(("warn", "liveness guard artifact has unreadable generated_at"))
     reds = [m for s, m in issues if s == "red"]
@@ -600,7 +611,7 @@ def c_liveness_canary():
 # ── semantic_conformance rider (D146-cont; design: workspace state/generated/out_conformance_port_design_2026-11-06.md) ──
 # CI owns gated legs 1+2 of out-semantic-conformance.js (legs 3/4 + judgment disposals stay
 # session-side weekly). RED on WORSENING, not presence: leg-2 has been non-zero since 10-18
-# (INF-EXTERNAL-WAITS-1 L16 carries the fix wait), so zero-tolerance hourly RED pages nobody
+# (OUT-SJD-VISA-DERIVATION-1 carries the fix wait), so zero-tolerance hourly RED pages nobody
 # usefully. Trigger: deduped leg-2 RATE, 2-strike ceiling, like-for-like denominator guard,
 # era-aware zero-tolerance (resumes the session script's own gate law once the defect clears).
 # Leg-1 (OUT-side artifact) is judged by ROW across readings, not by count in one reading
@@ -614,7 +625,7 @@ _CONF = {"sample": 400, "companies": 150, "min_matched": 60, "ceiling": 0.25,
          "landing": "https://zapply.jobs/api/jobs",
          # Owner is a durable surface (module, lane, carrier line), never a task row: task rows close.
          "owner": {"module": "OUT", "lane": "visa signal conformance (leg-2 landing labels)",
-                   "carrier": "INF-EXTERNAL-WAITS-1 L16", "fix_owner": "dev team (RD-20261103-03)"}}
+                  "carrier": "OUT-SJD-VISA-DERIVATION-1", "fix_owner": "dev team (DEV_TEAM_LIST items 6-7)"}}
 # Discord conformance thresholds (D148; contract SLA "within ~15 min of pool update" now
 # measured - the soft contract number is codified here, flagged for the operator's quarterly
 # threshold-audit visibility and the 11-16 decision pass; measurement only, no behavior change).

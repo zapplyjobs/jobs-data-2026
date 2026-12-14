@@ -764,5 +764,64 @@ class HcFloorChainTest(unittest.TestCase):
         watch, ev = self.reading(hist, today_hc_live=20, now=self.NOW_1304)
         self.assertEqual(sorted(watch), ["below_days", "class", "fired", "floor"])
 
+
+class TestDataQualityLivenessGuard(unittest.TestCase):
+    """Pillar 1 + Missed-Clock Escalation checks on data/sjd-liveness-guard.json in c_data_quality."""
+
+    def _run(self, lg):
+        orig_proxy = voas.proxy_json
+        orig_guard = voas.guard_artifact
+        orig_now = voas.NOW
+        try:
+            voas.NOW = T0
+            voas.proxy_json = lambda name: (
+                {"total_checked": 100, "total_dead_fresh": 0} if name == "dead-links.json"
+                else ({"failed": []} if name == "publish-status.json" else {"repos": []})
+            )
+            voas.guard_artifact = lambda: lg
+            return voas.c_data_quality()
+        finally:
+            voas.proxy_json = orig_proxy
+            voas.guard_artifact = orig_guard
+            voas.NOW = orig_now
+
+    def _base_guard(self, **overrides):
+        g = {
+            "generated_at": (T0 - datetime.timedelta(hours=1)).isoformat(),
+            "full_time_db_matched": 8000,
+            "full_time_dropped_db_dead": 600,
+            "full_time_db_dead_remaining": 0,
+            "internship_verdicts_status": "active",
+            "internship_verdicts_age_h": 10.0,
+        }
+        g.update(overrides)
+        return g
+
+    def test_healthy_liveness_guard_is_green(self):
+        status, ev, _ = self._run(self._base_guard())
+        self.assertEqual(status, "GREEN")
+        self.assertIn("liveness guard armed", ev)
+
+    def test_aging_internship_verdicts_warns_before_fail_open(self):
+        status, ev, _ = self._run(self._base_guard(internship_verdicts_age_h=30.0))
+        self.assertEqual(status, "YELLOW")
+        self.assertIn("18.0h to fail-open", ev)
+        self.assertIn("INF-INTERN-EMPLOYER-VERDICTS-1", ev)
+
+    def test_stale_internship_verdicts_fail_open_is_yellow(self):
+        status, ev, _ = self._run(self._base_guard(internship_verdicts_status="stale", internship_verdicts_age_h=52.0))
+        self.assertEqual(status, "YELLOW")
+        self.assertIn("status=stale", ev)
+
+    def test_missing_internship_verdicts_is_yellow(self):
+        status, ev, _ = self._run(self._base_guard(internship_verdicts_status="missing", internship_verdicts_age_h=None))
+        self.assertEqual(status, "YELLOW")
+        self.assertIn("status=missing", ev)
+
+    def test_db_dead_full_time_remaining_is_red(self):
+        status, ev, _ = self._run(self._base_guard(full_time_db_dead_remaining=2, internship_verdicts_age_h=6.0))
+        self.assertEqual(status, "RED")
+        self.assertIn("DB-dead remaining 2", ev)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
