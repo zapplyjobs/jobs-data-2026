@@ -23,6 +23,16 @@ on:
   schedule:
     - cron: '0 6 * * *'  # Daily 06:00 UTC (was weekly Monday; daily since OUT-ATSCLOSED-HIDE-1 — the consumer now hides ats-closed URLs each publisher cycle, so scan freshness = hide latency)
   workflow_dispatch:
+    inputs:
+      selftest:
+        description: "none = real run; fail = planted failure; timeout = planted 3-minute timeout (both post a [SELFTEST] alert)"
+        required: false
+        default: "none"
+        type: choice
+        options:
+          - none
+          - fail
+          - timeout
   push:
     paths:
       - '.github/workflows/out-dead-link-check.yml'
@@ -34,9 +44,18 @@ permissions:
 jobs:
   dead-link-check:
     runs-on: ubuntu-latest
-    timeout-minutes: 300  # was 50 (README-universe era); L3 deep pass scans a 30d universe with per-host politeness (0.5s same-host spacing)
+    timeout-minutes: ${{ inputs.selftest == 'timeout' && 3 || 300 }}  # was 50 (README-universe era); L3 deep pass scans a 30d universe with per-host politeness (0.5s same-host spacing)
 
     steps:
+    - name: Selftest stall (planted timeout)
+      if: inputs.selftest == 'timeout'
+      run: sleep 600
+    - name: Selftest fail (planted failure)
+      if: inputs.selftest == 'fail'
+      run: |
+        echo "::error::planted failure (selftest=fail)"
+        exit 1
+
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
     - name: Check dead links + publish to Storage
@@ -76,14 +95,21 @@ jobs:
           echo "No dead links this pass - no alert"
         fi
 
-    - name: Notify #pipeline-alert on failure
-      if: failure()
+    - name: Notify #pipeline-alert on failure or timeout
+      if: always()
       env:
         DISCORD_TEAM_TOKEN: ${{ secrets.DISCORD_TEAM_TOKEN }}
         DISCORD_PIPELINE_ALERT_CHANNEL_ID: ${{ secrets.DISCORD_PIPELINE_ALERT_CHANNEL_ID }}
+        JOB_STATUS: ${{ job.status }}
+        SELFTEST: ${{ inputs.selftest || 'none' }}
       run: |
-        BODY=$(jq -n --arg t "Dead-link check FAILED at $(date -u '+%Y-%m-%dT%H:%M:%SZ') — see run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" '{content: $t}')
-        curl -s -X POST "https://discord.com/api/v10/channels/${DISCORD_PIPELINE_ALERT_CHANNEL_ID}/messages" \
+        set -uo pipefail
+        if [ "$JOB_STATUS" = "success" ]; then exit 0; fi
+        PREFIX=""
+        if [ "$SELFTEST" != "none" ]; then PREFIX="[SELFTEST] "; fi
+        BODY=$(jq -n --arg t "${PREFIX}OUT dead-link check ended ${JOB_STATUS} at $(date -u '+%Y-%m-%dT%H:%M:%SZ') — a timed-out job shows as cancelled — see run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" '{content: $t}')
+        HTTP=$(curl -s -o "$RUNNER_TEMP/discord_resp.json" -w '%{http_code}' -X POST "https://discord.com/api/v10/channels/${DISCORD_PIPELINE_ALERT_CHANNEL_ID}/messages" \
           -H "Authorization: Bot ${DISCORD_TEAM_TOKEN}" \
           -H "Content-Type: application/json" \
-          -d "$BODY" | jq -r '.id // "post-failed"' > /dev/null
+          -d "$BODY")
+        echo "discord http=${HTTP} message_id=$(jq -r '.id // .message // "no-id"' "$RUNNER_TEMP/discord_resp.json" 2>/dev/null)"
