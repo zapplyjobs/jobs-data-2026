@@ -154,7 +154,14 @@ jobs:
           "
 
       - name: Run enrichment
-        run: node .github/scripts/processing/lib/enrich-jobs.js
+        # ENR-ENRICH-HEAP-1 (2026-12-19): this step holds the whole description map (370,678 entries on
+        # 2026-12-19) and crossed node's default heap limit in 23 of 38 runs from 2026-12-18T21:26Z
+        # ("Reached heap limit", exit 134), after the runs of the hours before had passed on the same code.
+        # The heap is sized from the runner's own memory, three fifths of it, and the value is printed.
+        run: |
+          export NODE_OPTIONS="--max-old-space-size=$(( $(awk '/^MemTotal/ { print int($2 / 1024 * 3 / 5) }' /proc/meminfo) ))"
+          echo "heap limit: ${NODE_OPTIONS}"
+          node .github/scripts/processing/lib/enrich-jobs.js
         env:
           # INF-ENR-STALE-DRAIN-TRIGGER-1 (2026-08-27): one-shot migration mode — dispatch-only
           # input, false on every push/wave trigger (never default-on). Self-terminating: the
