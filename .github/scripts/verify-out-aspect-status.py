@@ -425,10 +425,9 @@ def _supabase_live(ids):
     return lookup
 
 def _canary_thresholds():
-    # Registry-driven canary thresholds (PHASE2 leg-3, D148): one versioned JSON both runners
-    # read verbatim - CI here, session out-liveness-canary.sh from its canonical clone path.
-    # Operator word -> JSON edit -> both runners re-point; no code change (D147
-    # AlarmDoctrineResearcher choice 5). Defaults below mirror the pre-file settled law.
+    # Registry-driven canary thresholds (PHASE2 leg-3, D148): one versioned JSON the hourly
+    # verifier reads verbatim. Operator word -> JSON edit -> the verifier re-points; no code
+    # change (D147 AlarmDoctrineResearcher choice 5). Defaults below mirror the pre-file law.
     try:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "out-canary-thresholds.json")) as f:
             t = json.load(f)
@@ -436,36 +435,7 @@ def _canary_thresholds():
             return t
     except Exception:
         pass
-    return {"rider_threshold": 0.70, "hc_floor": 0.7368, "day_rule": "last",
-            "escalation_class": "yellow", "history_depth": 72}
-
-def _consec_days(day_list, ref):
-    """Longest run of consecutive calendar days in day_list ending at or before ref.
-    String-domain throughout (OUT-LIVENESS-CONSECDAYS-TYPEBUG-1): day_list carries
-    h['ts'][:10] day STRINGS while ref is now_d = NOW.date() (a datetime.date); the old
-    mixed-type filter `d <= ref` raised TypeError uncaught -> whole liveness_canary check
-    false-RED once history carried healthcare readings (live 11-21, runs 44847685489+)."""
-    ref_s = ref.isoformat() if isinstance(ref, datetime.date) else str(ref)[:10]
-    ds = {str(d)[:10] for d in day_list}
-    n, cur = 0, ref_s
-    while cur in ds:
-        n += 1
-        cur = (datetime.date.fromisoformat(cur) - datetime.timedelta(days=1)).isoformat()
-    return n
-
-def _hc_watch_run(day_list, ref):
-    """The below-floor run the hc-floor watch judges (OUT D183). With day_rule=last, one
-    in-band reading at the end of today drops today from the set, and _consec_days - which
-    counts only a run ENDING at ref - then returns 0 while yesterday's chain is still
-    outstanding (live 2026-12-02: fired=True at 12:04Z on [11-30, 12-01, 12-02]; fired=False
-    at 13:04Z with [11-30, 12-01] unchanged). The watch now judges the run ending today, or,
-    when today is in band, the run ending yesterday: an outstanding chain stays visible one
-    further day, then clears. Returns (run_length, ends) with ends in {"today", "yesterday"}."""
-    n = _consec_days(day_list, ref)
-    if n:
-        return n, "today"
-    ref_d = ref if isinstance(ref, datetime.date) else datetime.date.fromisoformat(str(ref)[:10])
-    return _consec_days(day_list, ref_d - datetime.timedelta(days=1)), "yesterday"
+    return {"rider_threshold": 0.70, "escalation_class": "yellow", "history_depth": 72}
 
 def score_liveness(canary, lookup, th):
     """Pure scoring core (D163 re-anchor bundle, row OUT-CANARY-REANCHOR-BUILD-1; fixtures drive
@@ -507,27 +477,25 @@ def zombie_candidates(sampled_ids, lookup, dead_repos):
     """One-line zombie side-car (operator word 2026-11-14; the founding 09-14 class): a job the
     boards render, the DB keeps active, and the nightly scan reports dead (dead-links.json
     'repo' field IS the source id - D163 fixture-verified). Candidate evidence only: session
-    adjudication (class yellow, never pages), same law as the hc-floor watch."""
+    adjudication (class yellow, never pages)."""
     return sorted(i for i in sampled_ids if lookup.get(i) and i in dead_repos)
 
 
 def c_liveness_canary():
     # Ported rider (session out-liveness-canary.sh ran weekly) -> CI hourly. Re-anchored per the
     # operator word 2026-11-14 (D163): the alarm boundary lives BELOW the accepted baseline band
-    # (out-canary-thresholds.json alarm_floor, provisional), the missing_from_jobs removal
-    # signature fires the alarm, and the zombie class gets its own candidate side-car below.
+    # (out-canary-thresholds.json alarm_floor), the missing_from_jobs removal signature fires
+    # the alarm, and the zombie class gets its own candidate side-car below.
     # Accepted-band readings stay off the alarm channel (D116 disposals). No YELLOW band is
-    # added (D146: permanent false-alarm color). Session-side 12-run history/delta stays
-    # session-side; CI publishes the per-run rate.
+    # added (D146: permanent false-alarm color).
+    # RETIRED 2026-12-20 (operator word, RULINGS.md 2026-12-20 OUT, OUT-CRISISFACTS-CANARY-1):
+    # the two README legs (ngj_readme, healthcare_readme) and the hc-floor watch that rode on
+    # the healthcare one. They sampled wrapped zapply.jobs/l/d/<id> links against the site's
+    # job table; no GitHub board prints a wrapped link any more (US since 2026-12-18, Canada
+    # and Spain since 2026-12-12), so both legs read 0/0 and RED from 2026-12-18 06:03Z and
+    # could never reset. One leg stays: the sjd artifact's rows active on the site.
     canary = []
     TH = _canary_thresholds()
-    for name, repo in (("ngj_readme", "New-Grad-Jobs-2027"), ("healthcare_readme", "New-Grad-Healthcare-Jobs-2027")):
-        try:
-            text = _fetch(f"https://raw.githubusercontent.com/{ORG}/{repo}/main/README.md")
-            ids = re.findall(r"zapply\.jobs/l/d/([A-Za-z0-9._~-]+)", text)
-            canary.append((name, _stride(ids, 20), len(set(ids)), None))
-        except Exception as e:
-            canary.append((name, [], 0, str(e)[:120]))
     try:
         art = _r2_json("data/sjd-jobs.json")
         if art is None:
@@ -560,53 +528,30 @@ def c_liveness_canary():
     if reds:
         ev = "; ".join(reds[:3]) + (" | " + ev if ev else "")
 
-    # PHASE2 leg-3 (D148 port; design verdict Phase2Judge): rolling intraday history + the
-    # mechanized hc-floor watch. AMENDED 11-14 (D163, operator word on the semantics verdict):
-    # the re-anchor bundle is LANDED LAW - alarm_floor (provisional, 11-20 ratifies via JSON
-    # edit) + missing_fire + the zombie side-car below. The watch consequence stays session
-    # adjudication ("-> investigate", D146 pre-commitment), so it NEVER colors this aspect
-    # (no YELLOW band: D146 disposed that as a permanent false-alarm color) - it lands in
-    # rider_state + evidence for the next session touch and the sweep's rider legs.
-    now_d = NOW.date()
+    # Rolling intraday history of the scores (D148 port), published in rider_state for the next
+    # session and the sweep's rider legs. AMENDED 11-14 (D163, operator word on the semantics
+    # verdict): the re-anchor bundle is LANDED LAW - alarm_floor + missing_fire + the zombie
+    # side-car above. Its classes stay session adjudication, so they never color this aspect
+    # (no YELLOW band: D146 disposed that as a permanent false-alarm color).
     entry = {"ts": NOW.isoformat(), **{k: (round(v, 4) if isinstance(v, float) else None)
                                        for k, v in scores.items()}}
     prev_rider = (proxy_json("out-aspect-status.json") or _r2_json("data/out-aspect-status.json")
                   or {}).get("rider_state", {}).get("liveness_canary", {})
     prev_hist = prev_rider.get("history") or []
     hist = (prev_hist + [entry])[-TH["history_depth"]:]
-    hc_by_day = {}
-    for h in hist:
-        if h.get("healthcare_readme") is None:
-            continue
-        hc_by_day[h["ts"][:10]] = h["healthcare_readme"]  # day_rule=last reading of the day wins
-    watch_days = [d for d, v in sorted(hc_by_day.items()) if v < TH["hc_floor"]]
-    run_n, run_ends = _hc_watch_run(watch_days, now_d)
-    consec = run_n >= 2
-    # When the run ends yesterday the clause must say WHY today is not in the run: a day-last
-    # reading in band, or no healthcare reading at all today (README read failed -> no key).
-    today_measured = now_d.isoformat() in hc_by_day
     _RIDER_STATE["liveness_canary"] = {
         "generated_at": NOW.isoformat(),
         "scores": {k: round(v, 4) for k, v in scores.items()},
         "alarm_floor": TH.get("alarm_floor"),
         "zombie_sidecar": {"candidates": zombies[:10], "checked": len(all_ids),
                            "dead_store": bool(dead_repos), "class": "yellow"},
-        "hc_floor_watch": {"fired": bool(consec),
-                           "below_days": watch_days[-5:],
-                           "floor": TH["hc_floor"], "class": TH["escalation_class"]},
         "history": hist,
         "history_baseline_reset": prev_hist == [],
     }
-    if consec:
-        ev += (f" | hc-floor watch FIRED ({run_n} consecutive days < {TH['hc_floor']}"
-               + ("" if run_ends == "today" else
-                  "; chain ended yesterday, today's last reading in band" if today_measured else
-                  "; chain ended yesterday, today unmeasured")
-               + f"; class {TH['escalation_class']}: session adjudication, not a page)")
     if zombies:
         ev += (f" | zombie side-car candidates {len(zombies)} (DB-active + rendered + scan-dead; "
                f"class yellow: session adjudication, not a page)")
-    return status, ev, "supabase-rest+gh-raw+R2"
+    return status, ev, "supabase-rest+R2"
 
 # ── semantic_conformance rider (D146-cont; design: workspace state/generated/out_conformance_port_design_2026-11-06.md) ──
 # CI owns gated legs 1+2 of out-semantic-conformance.js (legs 3/4 + judgment disposals stay
