@@ -77,7 +77,7 @@ jobs:
       - name: Generate lmia-sponsors.json from ESDC data
         run: |
           python3 .github/scripts/lmia-refresh.py \
-            --quarters ${{ inputs.quarters }} \
+            --quarters '${{ inputs.quarters || '8' }}' \
             --output lmia-sponsors.json
 
       - name: Install processing deps (uploader requires processing r2-client -> @aws-sdk; no root manifest exists to satisfy it via upward resolution)
