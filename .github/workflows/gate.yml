@@ -73,6 +73,9 @@ jobs:
       - name: OUT aspect verifier unit tests
         run: python3 .github/scripts/verify-out-aspect-status.test.py
 
+      - name: LMIA refresh unit tests (INF-NIGHTJOBS-UNPAGED-FAILS-1 — the catalogue guards, each with a planted failure)
+        run: python3 .github/scripts/lmia-refresh.test.py
+
       - name: Dependency-resolution check (INF-DEPRESOLUTION-ANALYZER-1 — blocks the silent-missing-module class)
         run: python3 .github/scripts/dep-resolution-check.py
 

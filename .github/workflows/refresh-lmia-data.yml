@@ -1,10 +1,15 @@
 name: Refresh LMIA Data
 
 # Quarterly refresh of lmia-sponsors.json from ESDC Positive LMIA Employers List.
-# Downloads quarterly XLSX files, extracts employer names, rebuilds from scratch,
+# Downloads the quarterly XLSX files, extracts employer names, rebuilds from scratch,
 # and uploads R2-canonical (data/lmia-sponsors.json) + Storage dual-write via the
 # standard uploader — mirrors refresh-lca-data.yml (INF-R2-STALERELIC-CLUSTER-1
 # single-homing fix pattern). The consumer enrich-jobs reads the input R2-first.
+#
+# INF-NIGHTJOBS-UNPAGED-FAILS-1: the quarter list and each file's address come from the
+# publisher's catalogue, read by the script on every run. A run that cannot read a whole
+# window (a late or renamed quarter, a failed file, a changed layout, too many employers
+# leaving) fails and publishes nothing; the previous list stays in place.
 #
 # INF-CANADA-LMIA-ARTIFACT-HEALTH-1: the previous Storage-only upload left the
 # input single-homed on a Supabase object that went missing (NoSuchKey since
@@ -74,16 +79,28 @@ jobs:
       - name: Install Python dependencies
         run: pip install openpyxl
 
-      - name: Generate lmia-sponsors.json from ESDC data
+      - name: Install processing deps (the previous-list read and the uploader require processing r2-client -> @aws-sdk; no root manifest exists to satisfy it via upward resolution)
+        run: cd .github/scripts/processing && npm install --no-audit --no-fund
+
+      - name: Fetch the published list (the run compares against it; INF-NIGHTJOBS-UNPAGED-FAILS-1)
+        continue-on-error: true
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+        run: |
+          mkdir -p .github/data
+          node -e "const {createR2Client}=require('./.github/scripts/processing/lib/storage/r2-client');createR2Client({prefix:'data/'}).downloadToFile('lmia-sponsors.json','.github/data/lmia-sponsors.prev.json').then(r=>console.log(r?'published list fetched':'no published list on R2: proceeding without the comparison'))"
+
+      - name: Generate lmia-sponsors.json from the publisher's catalogue
         env:
           QUARTERS: ${{ inputs.quarters || '8' }}
         run: |
           python3 .github/scripts/lmia-refresh.py \
             --quarters "$QUARTERS" \
-            --output lmia-sponsors.json
-
-      - name: Install processing deps (uploader requires processing r2-client -> @aws-sdk; no root manifest exists to satisfy it via upward resolution)
-        run: cd .github/scripts/processing && npm install --no-audit --no-fund
+            --output lmia-sponsors.json \
+            --existing .github/data/lmia-sponsors.prev.json
 
       - name: "Upload lmia-sponsors.json (R2 canonical + Storage dual-write — INF-CANADA-LMIA-ARTIFACT-HEALTH-1)"
         run: |
