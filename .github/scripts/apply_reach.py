@@ -344,12 +344,30 @@ def measure(links, limit):
     return results
 
 
-def rotating_boards(health, hour, k=BOARDS_AN_HOUR):
-    """k registry repos an hour, turning with the hour, so every board is read most days."""
+def board_order(health, hour, k=BOARDS_AN_HOUR):
+    """The registry repos in this hour's reading order: the sorted names turned by the hour
+    (k an hour), so every board comes first most days."""
     names = sorted({r.get("repo") for r in (health or {}).get("repos", []) if isinstance(r, dict) and r.get("repo")})
     if not names:
         return []
-    return [names[(hour * k + i) % len(names)] for i in range(min(k, len(names)))]
+    start = (hour * k) % len(names)
+    return [names[(start + i) % len(names)] for i in range(len(names))]
+
+
+def walk_order(order, probe, k=BOARDS_AN_HOUR, max_failed=2):
+    """Walk an order calling probe(board), which answers a list of links, [] for a README with
+    no Apply link (a curated board), or None for a failed read. Stops once k boards carried
+    links, or after max_failed failed reads. Returns (boards, failed)."""
+    boards, failed = [], []
+    for board in order:
+        if len(boards) >= k or len(failed) >= max_failed:
+            break
+        links = probe(board)
+        if links is None:
+            failed.append(board)
+        elif links:
+            boards.append(board)
+    return boards, failed
 
 
 def iso_age_min(text, now):
@@ -388,18 +406,24 @@ def run(now=None):
         surfaces["discord"] = summary
         samples += [dict(surface="discord", **{k: r.get(k) for k in ("title", "url", "verdict", "evidence", "family")}) for r in results]
 
-    board_results, boards_read = [], []
-    for board in rotating_boards(r3(s3, bucket, HEALTH_KEY), now.hour):
-        boards_read.append(board)
-        st, body = fetch(f"https://raw.githubusercontent.com/zapplyjobs/{board}/main/README.md")
-        if st != 200:
-            board_results.append({"board": board, "verdict": "uncertain", "evidence": f"README {st}", "family": "?"})
-            continue
-        board_results += measure(board_sample(body.decode("utf-8", "ignore"), board), BOARD_SAMPLE)
+    board_results, boards_read, cache = [], [], {}
+
+    def probe(board):
+        if board not in cache:
+            st, body = fetch(f"https://raw.githubusercontent.com/zapplyjobs/{board}/main/README.md")
+            cache[board] = None if st != 200 else board_sample(body.decode("utf-8", "ignore"), board)
+        return cache[board]
+
+    boards_read, failed_boards = walk_order(board_order(r3(s3, bucket, HEALTH_KEY), now.hour), probe)
+    for board in failed_boards:
+        board_results.append({"board": board, "verdict": "uncertain", "evidence": "README unreadable", "family": "?"})
+    for board in boards_read:
+        board_results += measure(cache[board], BOARD_SAMPLE)
     summary = summarize(board_results)
     summary["boards_read"] = boards_read
+    summary["boards_unreadable"] = failed_boards
     if summary["measured"] == 0 and not summary.get("reason"):
-        summary["reason"] = "no Apply link read on this hour's boards"
+        summary["reason"] = "no board README yielded an Apply link" + (f"; {len(failed_boards)} README reads failed" if failed_boards else "")
     surfaces["boards"] = summary
     samples += [dict(surface="boards", **{k: r.get(k) for k in ("board", "company", "role", "url", "verdict", "evidence", "family")}) for r in board_results]
 
@@ -450,8 +474,12 @@ def self_test():
     ok("summary counts measured = live + dead", (summ["measured"], summ["live"], summ["dead"], summ["uncertain"], summ["legacy"]) == (3, 2, 1, 1, 1) and "reason" not in summ)
     ok("an all-legacy sample has a reason and nothing measured", summarize([{"verdict": "legacy"}])["reason"] == "nothing measured: 0 uncertain, 1 of the retired tracked form")
     health = {"repos": [{"repo": "B"}, {"repo": "A"}, {"repo": "C"}, {"repo": "D"}]}
-    ok("three boards an hour, turning with the hour", rotating_boards(health, 0) == ["A", "B", "C"] and rotating_boards(health, 1) == ["D", "A", "B"] and rotating_boards(health, 2) == ["C", "D", "A"])
-    ok("no health artifact: no boards", rotating_boards(None, 0) == [])
+    ok("the order turns with the hour and covers every board", board_order(health, 0) == ["A", "B", "C", "D"] and board_order(health, 1) == ["D", "A", "B", "C"] and board_order(health, 2) == ["C", "D", "A", "B"])
+    ok("no health artifact: no boards", board_order(None, 0) == [])
+    links = {"A": [], "B": [{"url": "u"}], "C": None, "D": [{"url": "v"}]}
+    ok("the walk reads the boards with links, steps past a curated one and names a failed read", walk_order(["A", "B", "D", "C"], lambda b: links[b]) == (["B", "D"], ["C"]))
+    ok("the walk stops after two failed reads", walk_order(["C", "C", "B"], lambda b: links[b]) == ([], ["C", "C"]))
+    ok("the walk takes k boards", walk_order(["A", "B", "D", "A", "B"], lambda b: links[b], k=2)[0] == ["B", "D"])
     print("apply_reach self-test:", "PASS" if good[0] else "FAIL")
     return 0 if good[0] else 1
 
