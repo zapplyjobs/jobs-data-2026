@@ -795,5 +795,175 @@ class TestDataQualityLivenessGuard(unittest.TestCase):
         self.assertEqual(status, "RED")
         self.assertIn("DB-dead remaining 2", ev)
 
+class PublishedAspectSetTest(unittest.TestCase):
+    """The set the verifier publishes since 2026-12-23: each name has a reader that acts on it."""
+
+    RETIRED = ("verification", "monitoring", "performance", "infrastructure", "configuration",
+               "discoverability", "documentation", "change_mgmt")
+
+    def test_retired_aspects_are_gone(self):
+        for name in self.RETIRED:
+            self.assertNotIn(name, voas.CHECKS)
+            self.assertFalse(hasattr(voas, "c_" + name))
+
+    def test_the_published_set_is_the_agreed_eight(self):
+        self.assertEqual(set(voas.CHECKS), {"security", "data_quality", "readme_truth", "liveness_canary",
+                                           "semantic_conformance", "asset_drift", "discord_conformance", "apply_reach"})
+
+
+class CeilingTextTest(unittest.TestCase):
+    """The green reason of the visa conformance leg says what it measured."""
+
+    PREV = {"baseline_established": True, "zero_streak": 0, "leg2": {"compared": 88, "mismatches": 24}}
+
+    def leg1(self):
+        return {"compared": 372, "mismatches": 0, "drift": 0, "parity": 0, "lag": 0, "unresolved": 28, "ids": [], "samples": []}
+
+    def leg2(self, compared, mismatches):
+        return {"compared": compared, "mismatches": mismatches, "companies_attempted": 150,
+                "company_fetch_failures": 0, "company_name_misses": 0, "distinct": True}
+
+    def test_a_rate_above_the_ceiling_never_reads_as_under_it(self):
+        # 19 of 70 (27.1%) against 24 of 88 (27.3%): both at or above 25%, but the samples are not like-for-like.
+        r = voas._conformance_verdict(self.PREV, {"leg1": self.leg1(), "leg2": self.leg2(70, 19)})
+        self.assertEqual((r[0], r[1]), ("GREEN", "none"))
+        self.assertIn("at or above the 25% ceiling", r[5])
+        self.assertNotIn("< 25%", r[5])
+
+    def test_a_rate_under_the_ceiling_keeps_its_text(self):
+        r = voas._conformance_verdict(self.PREV, {"leg1": self.leg1(), "leg2": self.leg2(80, 5)})
+        self.assertEqual((r[0], r[1]), ("GREEN", "none"))
+        self.assertIn("< 25%", r[5])
+
+
+class ApplyReachVerdictTest(unittest.TestCase):
+    """apply_reach: RED only on a full sample under the floor; thin, missing and stale read cannot-know."""
+
+    def art(self, age_min=30, **surfaces):
+        return {"generated_at": (T0 - datetime.timedelta(minutes=age_min)).isoformat(),
+                "surfaces": {"discord": {"measured": 30, "live": 30}, "boards": {"measured": 30, "live": 28}, **surfaces}}
+
+    def test_healthy_surfaces_are_green_with_their_counts(self):
+        status, ev = voas.apply_reach_verdict(self.art(), T0)
+        self.assertEqual(status, "GREEN")
+        self.assertIn("discord 30/30 = 100%", ev)
+        self.assertIn("boards 28/30 = 93%", ev)
+
+    def test_a_surface_under_the_floor_on_a_full_sample_is_red(self):
+        status, ev = voas.apply_reach_verdict(self.art(discord={"measured": 30, "live": 0}), T0)
+        self.assertEqual(status, "RED")
+        self.assertIn("discord 0/30 = 0%", ev)
+        self.assertIn("boards 28/30 = 93%", ev)
+
+    def test_exactly_at_the_floor_is_not_red(self):
+        status, _ = voas.apply_reach_verdict(self.art(discord={"measured": 20, "live": 18}), T0)
+        self.assertEqual(status, "GREEN")
+
+    def test_a_thin_sample_is_cannot_know_even_when_every_link_misses(self):
+        status, ev = voas.apply_reach_verdict(self.art(discord={"measured": 5, "live": 0}), T0)
+        self.assertEqual(status, "YELLOW")
+        self.assertIn("thin sample", ev)
+
+    def test_a_missing_surface_is_cannot_know(self):
+        art = self.art()
+        del art["surfaces"]["boards"]
+        status, ev = voas.apply_reach_verdict(art, T0)
+        self.assertEqual(status, "YELLOW")
+        self.assertIn("boards: cannot know", ev)
+
+    def test_an_unreadable_artifact_is_cannot_know(self):
+        for art in (None, {}, "x", []):
+            status, ev = voas.apply_reach_verdict(art, T0)
+            self.assertEqual(status, "YELLOW", art)
+            self.assertIn("unmeasured", ev)
+
+    def test_a_stale_or_undated_artifact_is_cannot_know(self):
+        status, ev = voas.apply_reach_verdict(self.art(age_min=300), T0)
+        self.assertEqual(status, "YELLOW")
+        self.assertIn("300 min old", ev)
+        status, ev = voas.apply_reach_verdict({"surfaces": {}}, T0)
+        self.assertEqual(status, "YELLOW")
+        self.assertIn("undated", ev)
+
+
+class ApplyReachModuleTest(unittest.TestCase):
+    """The sampler's pure parts (apply_reach.py, its own self-test), run by the gate through this file."""
+
+    def test_self_test_passes(self):
+        import contextlib, io
+        spec = importlib.util.spec_from_file_location("apply_reach", pathlib.Path(__file__).parent / "apply_reach.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = mod.self_test()
+        self.assertEqual(rc, 0, out.getvalue())
+
+    def test_the_floor_the_verifier_judges_is_the_one_the_sampler_publishes(self):
+        spec = importlib.util.spec_from_file_location("apply_reach", pathlib.Path(__file__).parent / "apply_reach.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(voas._APPLY_REACH["floor"], mod.FLOOR)
+
+
+class ReadmeCadenceCopyTest(unittest.TestCase):
+    """check_cadence_copy: the seven cases of the session sweep it was ported from, and its place in readme_truth."""
+
+    NOW_ = datetime.datetime(2026, 12, 13, 22, 0, tzinfo=datetime.timezone.utc)
+    FRESH = {"pushed_at": "2026-12-13T21:45:00Z"}
+    STALE = {"pushed_at": "2026-12-11T10:00:00Z"}
+
+    def call(self, body, meta, pipeline):
+        return voas.check_cadence_copy("b", body, meta, pipeline, self.NOW_)
+
+    def test_negations_never_flag(self):
+        self.assertEqual(self.call("> Open and close statuses are not updated daily.\n", self.STALE, False), ([], []))
+        self.assertEqual(self.call("Statuses aren't updated daily; not currently updated weekly.\n", self.FRESH, True), ([], []))
+
+    def test_pipeline_board_claiming_daily_fails(self):
+        f, w = self.call("Fresh jobs, updated daily.\n", self.FRESH, True)
+        self.assertEqual(len(f), 1)
+        self.assertIn("contradiction", f[0])
+        self.assertEqual(w, [])
+
+    def test_fast_claim_on_a_stale_push_fails(self):
+        f, _ = self.call("Updated every 10 minutes.\n", self.STALE, True)
+        self.assertEqual(len(f), 1)
+        self.assertIn("stale", f[0])
+
+    def test_fast_claim_on_a_fresh_push_passes_and_table_rows_are_not_header(self):
+        self.assertEqual(self.call("Updated every 10 minutes.\n| Company | Role |\n| --- | --- |\n| X | Updated daily |\n", self.FRESH, True), ([], []))
+
+    def test_manual_board_claiming_daily_when_stale_warns(self):
+        f, w = self.call("Curated list, updated daily.\n", self.STALE, False)
+        self.assertEqual(f, [])
+        self.assertEqual(len(w), 1)
+
+    def test_missing_repo_meta_skips_the_freshness_math(self):
+        self.assertEqual(self.call("Updated every 10 minutes.\n", None, True), ([], []))
+
+    def test_readme_truth_reads_the_cadence_copy(self):
+        import base64
+        table = "| **Co** | **Role** |\n| --- | --- |\n| a | b |\n"
+
+        def reading(body):
+            saved = (voas.gh_json, voas._repo_tree, voas._registry_boards, voas.NOW)
+            try:
+                voas.NOW = self.NOW_
+                voas._registry_boards = lambda: [("b", "board")]
+                voas._repo_tree = lambda repo: {"images/covers/cover.png": "sha"}
+                voas.gh_json = lambda args, attempts=3: (
+                    {"content": base64.b64encode(body.encode()).decode()} if args[1].endswith("/contents/README.md")
+                    else {"description": "d", "pushed_at": self.FRESH["pushed_at"]})
+                return voas.c_readme_truth()
+            finally:
+                voas.gh_json, voas._repo_tree, voas._registry_boards, voas.NOW = saved
+
+        status, ev, _ = reading("Updated every 10 minutes.\n" + table)
+        self.assertEqual(status, "GREEN", ev)
+        status, ev, _ = reading("Fresh jobs, updated daily.\n" + table)
+        self.assertEqual(status, "RED", ev)
+        self.assertIn("cadence copy contradiction", ev)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

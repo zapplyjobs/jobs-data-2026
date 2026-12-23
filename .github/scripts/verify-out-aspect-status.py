@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# CANONICAL: this jobs-data-2026 copy publishes the official artifact (data/out-aspect-status.json on R2; Supabase-storage mirror pipeline-data/). The old GenAI_Work workspace mirror at projects/zjp/scripts/ was TOMBSTONED 11-05 (16-line pointer, OUT-ASPECTVERIFIER-MIRROR-DRIFT-1) - never resurrect it; session-side instruments are deep-pass only (sole-measurer law, D148 leg-4). Session-side code-fact citations use the canonical clone /home/ahd/zjp-repos/jobs-data-2026 (clone discipline, D146). Header trued 11-10 D158: the pre-11-10 warning named the mirror as live, which it no longer is.
+# CANONICAL: this jobs-data-2026 copy publishes the official artifact (data/out-aspect-status.json on R2, read through the zjp-data-proxy). Its Supabase Storage mirror ended 2026-12-23: no reader. The old workspace mirror stays tombstoned (2026-11-05): never resurrect it; session-side instruments read the artifact, they do not re-measure it.
 """
 verify-out-aspect-status.py — OUT aspect-status VERIFIER (ASPECT_STATUS_CONTRACT.md, verified model).
 
@@ -7,21 +7,27 @@ Produces OUT's aspect-status as the RESULT of objective machine checks on live s
 (NOT self-report). CI-portable: uses repo-relative paths (.github/scripts/processing submodule),
 gh-api (GH_TOKEN), and the zjp-data-proxy. Run from the jobs-data-2026 repo root.
 
-Aspects (OUT-scoped, per OUT-ASPECT-VERIFY-1):
-  verification, monitoring, performance, infrastructure, configuration, discoverability,
-  security, documentation, change_mgmt, data_quality -> objective checks
-  readme_truth, liveness_canary, semantic_conformance -> objective checks (CI-ported riders:
-    readme_truth + liveness_canary 2026-11-05; semantic_conformance 2026-11-06 = gated legs 1+2
-    of the session deep-pass monitor, RED on WORSENING not presence - legs 3/4 + disposals stay
-    session-side)
-  asset_drift (2026-11-10, PHASE2 leg-2) -> manifest-vs-board sha equality, presence-RED
-  discord_conformance (2026-11-10, hole#2 closer) -> posting latency/miss/repost/routing/
-    verifier-liveness classes; MONITORING ONLY, never mutates posting (operator-gated)
-  content_quality, coordination -> OMITTED (subjective -> STATE narrative)
+The published set (since 2026-12-23, operator word on OUT-SCOPE-CLEANUP-1):
+  data_quality -> dead-link rate, the sjd liveness guard, visa fill and undated rate
+  readme_truth -> what a visitor sees on each board README: images, cover, month-age
+    tokens, cross-promo links, description, and the header's cadence copy against the
+    repo's last push
+  liveness_canary -> the sjd artifact leg (rows of the feed active on the site)
+  semantic_conformance -> gated legs 1+2 of the session monitor (RED on worsening; legs
+    3/4 were informational and retired with the session monitor)
+  asset_drift -> consumer assets equal the job-board-assets manifest, presence-RED
+  discord_conformance -> posting latency/miss/repost/routing/verifier-liveness classes;
+    MONITORING ONLY, never mutates posting
+  apply_reach -> the share of sampled Apply links on Discord and on the boards that reach
+    the employer (out-apply-reach.yml); RED under 90 percent on a full sample, YELLOW on a
+    thin, missing or stale sample, never a green zero
+  security -> Dependabot alerts in the two runner repos; leaves when INF's own read is live
+Retired 2026-12-23, none printed by the lane check and none acted on: verification,
+  monitoring, performance, infrastructure, configuration, discoverability, documentation,
+  change_mgmt. content_quality and coordination stay OMITTED (subjective).
 
-v1 caveats (honest): data_quality reads the dead-link scan (known to undercount soft-404/IP-
-dependent dead links — TikTok; real rate higher than reported); configuration/discoverability/
-change_mgmt are structural-existence proxies (not deep validity); verification is a 3-run snapshot.
+Caveat (honest): data_quality reads the dead-link scan, which undercounts soft-404 and
+IP-dependent dead links (TikTok); the real rate is higher than reported.
 """
 import base64, hashlib, json, os, re, subprocess, urllib.request, urllib.parse, datetime, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -44,12 +50,6 @@ def gh_json(args, attempts=3):
             if a < attempts - 1:
                 time.sleep(2 * (a + 1))
     return None
-
-def gh_runs(repo, workflow=None, limit=5):
-    args = ["run", "list", "-R", repo, "-L", str(limit), "--json", "status,conclusion,createdAt,updatedAt"]
-    if workflow:
-        args[1:1] = ["-w", workflow]
-    return [r for r in (gh_json(args) or []) if r.get("status") == "completed"]
 
 def proxy_json(path):
     try:
@@ -78,79 +78,6 @@ def guard_artifact():
 
 def green_if(cond): return "GREEN" if cond else "RED"
 
-def c_verification():
-    # Workflows that SHOULD pass. out-health-check + out-dead-link-check are BOTH EXCLUDED —
-    # their exit-1 is BY DESIGN (issues found -> tracking issue), not a CI failure.
-    # Health-check detects data quality issues (visa fill, Undated %); dead-link-check
-    # detects dead URLs. Both correctly exit 1 when they find issues. The monitoring aspect
-    # (c_monitoring) checks they're CONFIGURED + have recent runs — that's the right gate.
-    fails = total = 0; detail = []
-    for wf in ("post-to-discord.yml",):
-        runs = gh_runs("zapplyjobs/jobs-data-2026", workflow=wf, limit=3)
-        for r in runs:
-            total += 1
-            if r.get("conclusion") != "success":
-                fails += 1
-        detail.append(f"{wf}:{len(runs)}")
-    status = "GREEN" if (total and fails == 0) else ("YELLOW" if fails < total else "RED")
-    return status, f"{total} recent runs, {fails} non-success ({', '.join(detail)})", "gh-api:CI"
-
-def c_monitoring():
-    hc = gh_runs("zapplyjobs/jobs-data-2026", workflow="out-health-check.yml", limit=1)
-    dl = gh_runs("zapplyjobs/jobs-data-2026", workflow="out-dead-link-check.yml", limit=1)
-    return green_if(hc and dl), "health-check + dead-link-scan configured, recent runs present", "gh-api:workflows"
-
-def c_performance():
-    # limit=5 + most-recent COMPLETED run — avoids a false "no recent run" RED when the latest
-    # run is momentarily in-progress (post-to-discord runs every 15min; ~13% in-progress window).
-    runs = gh_runs("zapplyjobs/jobs-data-2026", workflow="post-to-discord.yml", limit=5)
-    if not runs:
-        return "RED", "no recent COMPLETED post-to-discord run (of last 5)", "gh-api:runtime"
-    try:
-        c = datetime.datetime.fromisoformat(runs[0]["createdAt"].replace("Z", "+00:00"))
-        u = datetime.datetime.fromisoformat(runs[0]["updatedAt"].replace("Z", "+00:00"))
-        secs = (u - c).total_seconds()
-        status = "GREEN" if secs < 900 else ("YELLOW" if secs < 1500 else "RED")
-        return status, f"post-to-discord run {secs:.0f}s", "gh-api:runtime"
-    except Exception:
-        return "YELLOW", "runtime parse failed", "gh-api:runtime"
-
-def c_infrastructure():
-    hc = proxy_json("out-health-check.json")
-    if not hc:
-        return "RED", "out-health-check.json unreachable", "proxy:out-health-check"
-    dests = hc.get("destinations") or hc.get("healthCheck", {}).get("destinations") or []
-    repos = hc.get("repos") or []
-    # Gate on BOTH destination uptime (sjd/zapply boards) AND consumer-repo push health
-    # (README deploy verdicts). Previously only destinations were gated — a stale consumer
-    # repo left this aspect GREEN even though OUT output stopped reaching that surface.
-    failing = ([d.get("name") for d in dests if (d.get("verdict", "").upper() != "PASS")]
-               + [r.get("repo") for r in repos if (r.get("verdict", "").upper() != "PASS")])
-    # Top-level verdict gate: some health-check failure classes append to issues[] + exit 1
-    # WITHOUT setting any per-item verdict (critical-workflow failures, peer-lag edge cases) —
-    # and the tracking-issue alert step itself can fail (observed 2026-08-17 15:07Z run
-    # 32041303487: checks failed AND issue step failed → zero alert anywhere). Gating on the
-    # aggregate verdict gives those classes an independent aspect-side signal (<=6h).
-    verdict = (hc.get("verdict") or "").upper()
-    if verdict == "FAIL":
-        failing.append(f"verdict={verdict}")
-    if not dests and not repos:
-        return "YELLOW", "no destinations/repos in health-check", "proxy:out-health-check"
-    _names = lambda lst: ", ".join(x for x in lst if x) or "none"
-    return (green_if(not failing),
-            f"{len(dests)} destinations + {len(repos)} consumer repos, {len(failing)} failing: {_names(failing)}"
-            + (f" (incl. aggregate {verdict})" if verdict == "FAIL" else ""),
-            "proxy:out-health-check")
-
-def c_configuration():
-    paths = [f"{PROC}/discord/config.js", f"{PROC}/board-types.js"]
-    missing = [p for p in paths if not os.path.exists(p)]
-    return green_if(not missing), f"{len(paths)-len(missing)}/{len(paths)} OUT config files present (existence proxy)", "fs:config"
-
-def c_discoverability():
-    dirs = ["routing", "discord", "data"]
-    found = [d for d in dirs if os.path.isdir(f"{PROC}/{d}")]
-    return green_if(len(found) == len(dirs)), f"processing lib structure {len(found)}/{len(dirs)} present (structural proxy)", "fs:lib-structure"
 
 def c_security():
     crit = opens = 0; failed = []
@@ -164,23 +91,6 @@ def c_security():
         return "YELLOW", f"unable to verify {failed} (dependabot api); {opens} open / {crit} critical in the rest", "gh-api:dependabot"
     return green_if(crit == 0), f"{opens} open alerts, {crit} critical/high", "gh-api:dependabot"
 
-def c_documentation():
-    try:
-        out = subprocess.check_output(["git", "log", "-1", "--format=%ct"], text=True, timeout=10).strip()
-        age_d = (NOW.timestamp() - float(out)) / 86400
-        status = "GREEN" if age_d < 3 else ("YELLOW" if age_d < 14 else "RED")
-        return status, f"repo last commit {age_d:.1f}d ago (activity/freshness proxy)", "git:repo-commits"
-    except Exception:
-        return "YELLOW", "git log failed", "git:repo-commits"
-
-def c_change_mgmt():
-    wfdir = ".github/workflows"
-    try:
-        files = os.listdir(wfdir) if os.path.isdir(wfdir) else []
-    except Exception:
-        files = []
-    has_gate = any("gate" in f.lower() or "ci-gate" in f.lower() for f in files)
-    return green_if(has_gate), f"CI-gate workflow present ({has_gate}) — SDLC structural proxy", "fs:workflows"
 
 def c_data_quality():
     issues = []
@@ -266,6 +176,49 @@ def c_data_quality():
     evidence = "; ".join(m for _, m in issues) if issues else "dead-link + visa + undated all healthy"
     return status, f"{evidence}", "proxy:dead-links+health-check"
 
+_CADENCE_STALE_RE = re.compile(r"\b(?<!not\s)updated\s+(daily|weekly|monthly)\b", re.I)
+_CADENCE_FAST_RE = re.compile(r"\b(?<!not\s)updated\s+(every\s+\d+\s*(?:min|minute|minutes|hour|hours)|hourly)\b", re.I)
+
+def check_cadence_copy(repo, body, repo_meta, is_pipeline, now_utc=None):
+    """A board README's header must not claim a cadence its pushes contradict. Ported from
+    the session sweep (out-board-truth.py, retired 2026-12-23). Reads the header only (before
+    the first table separator, at most 55 lines), ignores negated claims, and skips the
+    freshness math when the repo metadata is missing. Returns (fails, warns)."""
+    fails, warns = [], []
+    header_lines = []
+    for line in body.splitlines()[:55]:
+        if re.match(r"^\|\s*[-:]+", line):
+            break
+        header_lines.append(line)
+    header = "\n".join(header_lines)
+    cleaned_header = re.sub(r"(?:\bnot\b|n't)(?:\s+\w+)?\s+updated\b", "not_updated", header, flags=re.I)
+    stale_claim = _CADENCE_STALE_RE.search(cleaned_header)
+    fast_claim = _CADENCE_FAST_RE.search(cleaned_header)
+    age_h = None
+    pushed_at = (repo_meta or {}).get("pushed_at") if isinstance(repo_meta, dict) else None
+    if pushed_at:
+        try:
+            ts = datetime.datetime.fromisoformat(pushed_at.replace("Z", "+00:00"))
+            now = now_utc or NOW
+            age_h = (now - ts).total_seconds() / 3600.0
+        except ValueError:
+            age_h = None
+    if is_pipeline:
+        if stale_claim:
+            fails.append(f"cadence copy contradiction ('{stale_claim.group(0)}' on a ~10-minute pipeline board)")
+        if fast_claim and age_h is not None:
+            if age_h > 24.0:
+                fails.append(f"cadence copy stale (claims '{fast_claim.group(0)}', last push {age_h:.1f}h ago)")
+            elif age_h > 6.0:
+                warns.append(f"cadence copy lagging (claims '{fast_claim.group(0)}', last push {age_h:.1f}h ago)")
+    else:
+        claim = fast_claim or stale_claim
+        if claim and age_h is not None:
+            limit_h = 48.0 if stale_claim and not fast_claim else 6.0
+            if age_h > limit_h:
+                warns.append(f"claims '{claim.group(0)}' (last push {age_h:.1f}h ago)")
+    return fails, warns
+
 def _registry_boards():
     # Consumer-board universe from the membership single source (OUT-BOARDLIST-SINGLE-SOURCE-1):
     # every non-infra registry entry carries render checks; class 'board' additionally gets
@@ -318,15 +271,18 @@ def _truth_one(repo, is_pipeline, pipeline_names):
     desc = gh_json(["api", f"repos/{ORG}/{repo}"])
     if not ((desc or {}).get("description") or "").strip():
         warns.append("description empty (SEO/link-preview)")
+    f, w = check_cadence_copy(repo, body, desc if isinstance(desc, dict) else None, is_pipeline)
+    fails += f
+    warns += w
     return fails, warns
 
 def c_readme_truth():
-    # Ported sweep leg (session out-board-truth.py ran weekly via out-ops sweep) -> CI hourly.
+    # Ported from the session sweep (out-board-truth.py, retired 2026-12-23) -> CI hourly.
     # Catches the "looks broken to a visitor" class the day it happens, not at the next
-    # session touch. Asset-manifest drift stays session-side (needs the job-board-assets
-    # clone; that repo's own CI syncs assets). gh api failure -> README unreadable -> FAIL:
-    # an unreadable README is exactly the visitor-visible subject of this aspect, and
-    # gh_json's 3-attempt retry guards transient 5xx/rate-limit flake.
+    # session touch: images, cover, month-age tokens, cross-promo links, description, and
+    # the header's cadence copy against the repo's last push. Asset drift is c_asset_drift.
+    # gh api failure -> README unreadable -> FAIL: an unreadable README is exactly the
+    # visitor-visible subject of this aspect; gh_json's 3-attempt retry guards flake.
     universe = _registry_boards()
     if universe is None:
         return "YELLOW", "board-registry.json unreadable in processing submodule", "fs:board-registry"
@@ -932,6 +888,9 @@ def _conformance_verdict(prev, cur):
             + ("" if recent_still else
                (f"; previous reading only {age:.0f} min old, persistence not judged yet"
                 if recent else "")))
+    if cur_rate >= _CONF["ceiling"]:
+        return "GREEN", "none", l4l, era, zero_streak, (f"leg2 rate {cur_rate:.1%} at or above the 25% ceiling on {leg2['compared']} compared rows; "
+                                                       "no second strike: the previous reading is not like-for-like or sits under the ceiling")
     return "GREEN", "none", l4l, era, zero_streak, f"leg2 rate {cur_rate:.1%} < 25% 2-strike ceiling"
 
 def c_semantic_conformance():
@@ -1244,14 +1203,56 @@ def c_discord_conformance():
     }
     return status, ev, "gh-api:runs+R2:discord-verification+supabase:expected-channels"
 
+_APPLY_REACH = {"min_measured": 20, "floor": 0.90, "max_age_min": 150}
+_APPLY_REACH_SURFACES = ("discord", "boards")
+
+def apply_reach_verdict(art, now=None):
+    """Pure. One line per surface. RED only on a surface whose full sample (at or above the
+    minimum) reaches the employer on fewer than 90 percent of its links. A thin sample, a
+    missing surface or a stale artifact is YELLOW and says so: never a green zero."""
+    now = now or NOW
+    if not isinstance(art, dict):
+        return "YELLOW", "out-apply-reach.json unreachable (reach unmeasured)"
+    try:
+        age = (now - datetime.datetime.fromisoformat(str(art.get("generated_at", "")).replace("Z", "+00:00"))).total_seconds() / 60
+    except Exception:
+        age = None
+    if age is None or age < -5 or age > _APPLY_REACH["max_age_min"]:
+        return "YELLOW", f"out-apply-reach.json {'undated' if age is None else f'{age:.0f} min old'} (reach unmeasured)"
+    surfaces = art.get("surfaces") or {}
+    lines, red, unknown = [], [], 0
+    for name in _APPLY_REACH_SURFACES:
+        s = surfaces.get(name) or {}
+        measured, live = s.get("measured"), s.get("live")
+        if not isinstance(measured, int) or not isinstance(live, int) or measured <= 0:
+            unknown += 1
+            lines.append(f"{name}: cannot know ({s.get('reason') or 'nothing measured'})")
+            continue
+        share = live / measured
+        if measured < _APPLY_REACH["min_measured"]:
+            unknown += 1
+            lines.append(f"{name}: {live}/{measured} thin sample, not judged")
+        elif share < _APPLY_REACH["floor"]:
+            red.append(f"{name} {live}/{measured} = {share:.0%}")
+        else:
+            lines.append(f"{name} {live}/{measured} = {share:.0%}")
+    if red:
+        return "RED", "under the 90% floor: " + "; ".join(red + [l for l in lines if l not in red])
+    if unknown:
+        return "YELLOW", "; ".join(lines)
+    return "GREEN", "; ".join(lines)
+
+def c_apply_reach():
+    art = proxy_json("out-apply-reach.json") or _r2_json("data/out-apply-reach.json")
+    status, evidence = apply_reach_verdict(art)
+    return status, evidence, "proxy:out-apply-reach"
+
 CHECKS = {
-    "verification": c_verification, "monitoring": c_monitoring, "performance": c_performance,
-    "infrastructure": c_infrastructure, "configuration": c_configuration,
-    "discoverability": c_discoverability, "security": c_security, "documentation": c_documentation,
-    "change_mgmt": c_change_mgmt, "data_quality": c_data_quality,
+    "security": c_security, "data_quality": c_data_quality,
     "readme_truth": c_readme_truth, "liveness_canary": c_liveness_canary,
     "semantic_conformance": c_semantic_conformance,
     "asset_drift": c_asset_drift, "discord_conformance": c_discord_conformance,
+    "apply_reach": c_apply_reach,
 }
 
 def verify():
