@@ -35,7 +35,6 @@ from concurrent.futures import ThreadPoolExecutor
 NOW = datetime.datetime.now(datetime.timezone.utc)
 PROXY = "https://zjp-data-proxy.wild-queen-069e.workers.dev/data"
 REPOS = ["zapplyjobs/jobs-data-2026", "zapplyjobs/job-board-processing"]
-PROC = ".github/scripts/processing/lib/src"  # processing submodule (job-board-processing)
 ORG = "zapplyjobs"
 REGISTRY = ".github/scripts/processing/lib/board-registry.json"  # membership single source (OUT-BOARDLIST-SINGLE-SOURCE-1)
 
@@ -191,7 +190,7 @@ def check_cadence_copy(repo, body, repo_meta, is_pipeline, now_utc=None):
             break
         header_lines.append(line)
     header = "\n".join(header_lines)
-    cleaned_header = re.sub(r"(?:\bnot\b|n't)(?:\s+\w+)?\s+updated\b", "not_updated", header, flags=re.I)
+    cleaned_header = re.sub(r"(?:\bnot\b|n't|\bnever\b)(?:\s+\w+)?\s+updated\b", "not_updated", header, flags=re.I)
     stale_claim = _CADENCE_STALE_RE.search(cleaned_header)
     fast_claim = _CADENCE_FAST_RE.search(cleaned_header)
     age_h = None

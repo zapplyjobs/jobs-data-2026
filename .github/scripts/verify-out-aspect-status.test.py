@@ -919,6 +919,7 @@ class ReadmeCadenceCopyTest(unittest.TestCase):
     def test_negations_never_flag(self):
         self.assertEqual(self.call("> Open and close statuses are not updated daily.\n", self.STALE, False), ([], []))
         self.assertEqual(self.call("Statuses aren't updated daily; not currently updated weekly.\n", self.FRESH, True), ([], []))
+        self.assertEqual(self.call("Listings are never updated daily; they land as found.\n", self.STALE, True), ([], []))
 
     def test_pipeline_board_claiming_daily_fails(self):
         f, w = self.call("Fresh jobs, updated daily.\n", self.FRESH, True)
