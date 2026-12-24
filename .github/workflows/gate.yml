@@ -73,6 +73,9 @@ jobs:
       - name: OUT aspect verifier unit tests
         run: python3 .github/scripts/verify-out-aspect-status.test.py
 
+      - name: INF aspect verifier unit tests (the Dependabot read on every page, never green on a failed read)
+        run: python3 .github/scripts/verify-inf-aspect-status.test.py
+
       - name: LMIA refresh unit tests (INF-NIGHTJOBS-UNPAGED-FAILS-1 — the catalogue guards, each with a planted failure)
         run: python3 .github/scripts/lmia-refresh.test.py
 

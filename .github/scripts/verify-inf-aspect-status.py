@@ -146,29 +146,45 @@ def c_monitoring():
     return status, f"pipeline-alert {'present' if wf_exists else 'MISSING'}, last run {'recent' if recent else 'stale/none'}", "gh-api:workflows"
 
 
-def c_security():
-    """No critical/high Dependabot alerts across INF pipeline repos.
+# The Dependabot read's repos: the two runners, the four private code repos and the dashboard.
+# The read is the successor of the lane verifier's security aspect handed over on 2026-12-23.
+SECURITY_REPOS = INF_REPOS + [
+    "zapplyjobs/job-board-aggregator",
+    "zapplyjobs/job-board-consumer",
+    "zapplyjobs/job-board-shared",
+    "zapplyjobs/zjp-dashboard",
+]
+CRITICAL_OR_HIGH = ("critical", "high")
 
-    Evidence carries the per-repo breakdown (RD-20261004-01 item 3: the
-    WHERE is the first question any responder asks; jobs-aggregator-engine
-    sits in both INF and SUP repo lists, so the two aspects legitimately
-    count the same alerts). A repo whose alert fetch FAILS is reported
-    UNVERIFIED (YELLOW), never silently counted as a clean zero."""
+
+def security_decision(pages_by_repo):
+    """Pure decision over each repo's paginated alert pages (None = the read failed or is disabled).
+    GREEN only at zero critical or high alerts across every repo; a failed or disabled read is never green."""
     total_open, crit, parts, failed = 0, 0, [], []
-    for repo in INF_REPOS:
-        alerts = gh_json(["api", f"/repos/{repo}/dependabot/alerts?state=open&per_page=100"])
+    for repo, pages in pages_by_repo.items():
         name = repo.split("/")[-1]
-        if alerts is None:
+        if pages is None:
             failed.append(name)
             continue
-        repo_crit = sum(1 for a in alerts if (a.get("security_advisory") or {}).get("severity") in ("critical", "high"))
+        alerts = [alert for page in pages for alert in (page or [])]
+        repo_crit = sum(1 for alert in alerts if (alert.get("security_advisory") or {}).get("severity") in CRITICAL_OR_HIGH)
         total_open += len(alerts)
         crit += repo_crit
         parts.append(f"{name}:{len(alerts)}({repo_crit}c/h)")
-    detail = f"{total_open} open alerts, {crit} critical/high [{', '.join(parts)}]"
+    detail = f"{total_open} open alerts, {crit} critical/high across {len(pages_by_repo)} repos ({', '.join(parts)})"
     if failed:
-        return "YELLOW", f"{detail} | UNVERIFIED (fetch failed, not counted as clean): {', '.join(failed)}", "gh-api:dependabot"
-    return green_if(crit == 0), detail, "gh-api:dependabot"
+        return "YELLOW", f"{detail} | UNVERIFIED (read failed or disabled, not counted as clean): {', '.join(failed)}"
+    return green_if(crit == 0), detail
+
+
+def c_security():
+    """No critical/high Dependabot alerts across the seven repos this lane reads, every page read.
+    The where is a responder's first question, so the evidence carries each repo's count."""
+    pages_by_repo = {}
+    for repo in SECURITY_REPOS:
+        pages_by_repo[repo] = gh_json(["api", f"/repos/{repo}/dependabot/alerts?state=open&per_page=100", "--paginate", "--slurp"])
+    status, detail = security_decision(pages_by_repo)
+    return status, detail, "gh-api:dependabot"
 
 
 def c_data_quality():
