@@ -10,6 +10,11 @@ on:
   schedule:
     - cron: '30 3 * * *'  # nightly, off-peak
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Prune in dry-run mode: print the day-folders the rule would delete, delete nothing'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -61,4 +66,5 @@ jobs:
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          MIRROR_PRUNE_DRY_RUN: ${{ inputs.dry_run }}
         run: node scripts/r2-durability-mirror.js
