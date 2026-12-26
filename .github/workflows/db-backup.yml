@@ -13,7 +13,8 @@
 #   definitions kept, data skipped — Supabase managed daily backups still capture everything.
 # - Compression at the default level. At the maximum level (-Z9) the dump step ran 41 to 56 minutes
 #   against a 60-minute job limit and two runs were cancelled at the limit (12-12, 12-18), reaching
-#   nobody; so the limit is 90 minutes and the dump compresses at the default level (676 MB measured).
+#   nobody; so the limit is 90 minutes and the dump compresses at the default level (4.53 GB on 2026-12-26,
+#   against 4.33 GB the night before at the maximum level; the dump step took 13 minutes there, 41 to 56 before).
 # - pg_restore --list smoke step every run: a backup that fails to open = failed backup.
 # - Restore drill (2026-09-04, PASSED): schema-only restore into scratch DB — public schema 34/34 tables,
 #   jobs 34/34 columns; 2 platform-internal entries skipped (pg_cron/realtime — platform reinstall owns them).
@@ -86,7 +87,7 @@ jobs:
             exit 0
           fi
           payload=$(jq -nc --arg c "RED: the nightly database backup ended with status '$JOB_STATUS'; the day's dump may be missing from R2. Run: $RUN_URL. Owner row: INF-DBBACKUP-DUMP-TIMEOUT-1." '{content: $c}')
-          curl -sS -o /dev/null -w 'notify HTTP %{http_code}\n' -X POST \
+          curl -sS --fail -o /dev/null -w 'notify HTTP %{http_code}\n' -X POST \
             -H "Authorization: Bot ${DISCORD_TOKEN}" \
             -H "Content-Type: application/json" \
             -d "$payload" \
