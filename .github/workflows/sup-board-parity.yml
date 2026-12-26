@@ -55,12 +55,16 @@ jobs:
       - name: Install processing submodule dependencies
         run: cd .github/scripts/processing && npm ci || npm install
 
-      - name: Download SUP tenant projection from Supabase Storage
+      - name: Download SUP tenant projection from R2
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
         run: |
-          curl -sf -o .github/data/sup_tenants.json \
-            'https://xxmhgagpbxjflajoaahy.supabase.co/storage/v1/object/public/pipeline-data/sup_tenants.json' \
-            && echo "tenants downloaded: $(python3 -c "import json;print(json.load(open('.github/data/sup_tenants.json'))['tenant_count'])")" \
-            || { echo "::error::FAILED to download sup_tenants.json (run sup-csv-sync.py --tenants from the SUP workspace)"; exit 1; }
+          pip install -q boto3
+          python3 -c "import boto3, os; s3 = boto3.client('s3', region_name='auto', endpoint_url=os.environ['R2_ENDPOINT'], aws_access_key_id=os.environ['R2_ACCESS_KEY_ID'], aws_secret_access_key=os.environ['R2_SECRET_ACCESS_KEY']); s3.download_file(os.environ['R2_BUCKET_NAME'], 'data/sup_tenants.json', '.github/data/sup_tenants.json'); print('Downloaded sup_tenants.json from R2')"
+          python3 -c "import json;print('tenants downloaded:', json.load(open('.github/data/sup_tenants.json'))['tenant_count'])"
 
       - name: Download jobs-metadata.json from R2
         env:
