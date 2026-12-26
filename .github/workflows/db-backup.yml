@@ -11,7 +11,9 @@
 #   rotation step never deleted anything in 47 nights (root cause unproven) and was removed.
 # - Excludes audit data from OUR dumps (10-21, operator-approved): audit.logged_actions + jobs_retention_archive
 #   definitions kept, data skipped — Supabase managed daily backups still capture everything.
-# - Measured dump = 676MB (default gzip); -Z9 trims it; 7d retention ~= 10GB under the R2 lifecycle rule.
+# - Compression at the default level. At the maximum level (-Z9) the dump step ran 41 to 56 minutes
+#   against a 60-minute job limit and two runs were cancelled at the limit (12-12, 12-18), reaching
+#   nobody; so the limit is 90 minutes and the dump compresses at the default level (676 MB measured).
 # - pg_restore --list smoke step every run: a backup that fails to open = failed backup.
 # - Restore drill (2026-09-04, PASSED): schema-only restore into scratch DB — public schema 34/34 tables,
 #   jobs 34/34 columns; 2 platform-internal entries skipped (pg_cron/realtime — platform reinstall owns them).
@@ -32,7 +34,7 @@ concurrency:
 jobs:
   backup:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - name: Install PostgreSQL 17 client
         run: |
@@ -43,7 +45,7 @@ jobs:
 
       - name: Dump database (custom compressed format)
         run: |
-          /usr/lib/postgresql/17/bin/pg_dump "$SUPABASE_DB_URL" -Fc -Z9 --no-owner --no-privileges \
+          /usr/lib/postgresql/17/bin/pg_dump "$SUPABASE_DB_URL" -Fc --no-owner --no-privileges \
             --exclude-table-data=audit.logged_actions \
             --exclude-table-data=public.jobs_retention_archive \
             -f db.dump
@@ -70,3 +72,22 @@ jobs:
 
       - name: Summary
         run: echo "backup db-backups/$(date -u +%F)/db.dump uploaded; retention 7d (R2 lifecycle rule db-backups-expire-7d)"
+
+      - name: Notify when the backup does not finish (failure, cancellation or timeout)
+        if: always()
+        env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TEAM_TOKEN }}
+          DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_PIPELINE_ALERT_CHANNEL_ID }}
+          JOB_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$JOB_STATUS" = "success" ]; then
+            echo "backup finished; nothing to post"
+            exit 0
+          fi
+          payload=$(jq -nc --arg c "RED: the nightly database backup ended with status '$JOB_STATUS'; the day's dump may be missing from R2. Run: $RUN_URL. Owner row: INF-DBBACKUP-DUMP-TIMEOUT-1." '{content: $c}')
+          curl -sS -o /dev/null -w 'notify HTTP %{http_code}\n' -X POST \
+            -H "Authorization: Bot ${DISCORD_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$payload" \
+            "https://discord.com/api/v10/channels/${DISCORD_CHANNEL_ID}/messages"
