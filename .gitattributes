@@ -16,3 +16,6 @@
 .github/scripts/lca-refresh.py filter=crypt diff=crypt merge=crypt
 .github/scripts/lmia-refresh.py filter=crypt diff=crypt merge=crypt
 .github/scripts/lmia-refresh.test.py filter=crypt diff=crypt merge=crypt
+
+# Shell scripts keep LF line endings on every checkout (CRLF breaks them under bash on Windows)
+*.sh text eol=lf
