@@ -732,6 +732,11 @@ class LivenessCanaryAfterRetirementTest(unittest.TestCase):
         self.assertNotIn("hc_floor", th)
         self.assertNotIn("day_rule", th)
 
+    def test_an_in_band_reading_names_the_band_as_a_known_gap(self):
+        status, ev, _, _ = self.reading(live_of_60=42)   # 0.70, inside the accepted band
+        self.assertEqual(status, "GREEN")
+        self.assertIn("sjd_artifact 0.70 (42/60, missing 0, in the accepted band 0.69-0.82, a known gap not health", ev)
+
     def test_retired_helpers_are_gone(self):
         self.assertFalse(hasattr(voas, "_hc_watch_run"))
         self.assertFalse(hasattr(voas, "_consec_days"))
@@ -799,15 +804,15 @@ class PublishedAspectSetTest(unittest.TestCase):
     """The set the verifier publishes since 2026-12-23: each name has a reader that acts on it."""
 
     RETIRED = ("verification", "monitoring", "performance", "infrastructure", "configuration",
-               "discoverability", "documentation", "change_mgmt")
+               "discoverability", "documentation", "change_mgmt", "security")
 
     def test_retired_aspects_are_gone(self):
         for name in self.RETIRED:
             self.assertNotIn(name, voas.CHECKS)
             self.assertFalse(hasattr(voas, "c_" + name))
 
-    def test_the_published_set_is_the_agreed_eight(self):
-        self.assertEqual(set(voas.CHECKS), {"security", "data_quality", "readme_truth", "liveness_canary",
+    def test_the_published_set_is_the_agreed_seven(self):
+        self.assertEqual(set(voas.CHECKS), {"data_quality", "readme_truth", "liveness_canary",
                                            "semantic_conformance", "asset_drift", "discord_conformance", "apply_reach"})
 
 
@@ -837,53 +842,104 @@ class CeilingTextTest(unittest.TestCase):
 
 
 class ApplyReachVerdictTest(unittest.TestCase):
-    """apply_reach: RED only on a full sample under the floor; thin, missing and stale read cannot-know."""
+    """apply_reach over the sampler's day of readings (operator word 2026-12-25): RED only on a
+    pool at or above its minimum that is under the floor; under the minimum, a missing surface,
+    the hourly shape, an unreadable or a stale artifact read cannot-know; every line publishes
+    the unread share, so blindness is never hidden."""
+
+    TH = {"apply_reach": {"floor": 0.90, "window_h": 24, "max_age_min": 150,
+                          "min_pool": {"discord": 40, "boards": 120}}}
+
+    @staticmethod
+    def s(measured, live, unread=None, dead_by=None, **extra):
+        u = sum(unread.values()) if unread else 0
+        return {"measured": measured, "live": live, "dead": measured - live, "uncertain": u, "sampled": measured + u,
+                "unread_classes": dict(unread or {}), "dead_by_family": dict(dead_by or {}), **extra}
 
     def art(self, age_min=30, **surfaces):
-        return {"generated_at": (T0 - datetime.timedelta(minutes=age_min)).isoformat(),
-                "surfaces": {"discord": {"measured": 30, "live": 30}, "boards": {"measured": 30, "live": 28}, **surfaces}}
+        return {"version": 2, "generated_at": (T0 - datetime.timedelta(minutes=age_min)).isoformat(), "window_h": 24,
+                "surfaces": {"discord": self.s(44, 41, {"bot-blocked domain": 12, "login-walled": 6}),
+                             "boards": self.s(130, 126, dead_by={"workday": 4}), **surfaces}}
 
-    def test_healthy_surfaces_are_green_with_their_counts(self):
-        status, ev = voas.apply_reach_verdict(self.art(), T0)
+    def test_healthy_surfaces_are_green_with_counts_window_and_unread_classes(self):
+        status, ev = voas.apply_reach_verdict(self.art(), T0, self.TH)
         self.assertEqual(status, "GREEN")
-        self.assertIn("discord 30/30 = 100%", ev)
-        self.assertIn("boards 28/30 = 93%", ev)
+        self.assertIn("discord 41/44 = 93% in 24h; dead 3; unread 18 of 62: bot-blocked domain 12, login-walled 6", ev)
+        self.assertIn("boards 126/130 = 97% in 24h; dead 4 (workday 4); unread 0 of 130", ev)
 
-    def test_a_surface_under_the_floor_on_a_full_sample_is_red(self):
-        status, ev = voas.apply_reach_verdict(self.art(discord={"measured": 30, "live": 0}), T0)
+    def test_a_surface_under_the_floor_on_a_full_pool_is_red_and_the_other_stays_on_the_line(self):
+        status, ev = voas.apply_reach_verdict(
+            self.art(discord=self.s(44, 10, unread={"login-walled": 6}, dead_by={"oracle": 34})), T0, self.TH)
         self.assertEqual(status, "RED")
-        self.assertIn("discord 0/30 = 0%", ev)
-        self.assertIn("boards 28/30 = 93%", ev)
+        self.assertIn("under the 90% floor: discord 10/44 = 23% in 24h; dead 34 (oracle 34); unread 6 of 50: login-walled 6", ev)
+        self.assertIn("boards 126/130 = 97%", ev)
+        self.assertIn("boards 126/130 = 97% in 24h; dead 4 (workday 4); unread 0 of 130", ev)
 
-    def test_exactly_at_the_floor_is_not_red(self):
-        status, _ = voas.apply_reach_verdict(self.art(discord={"measured": 20, "live": 18}), T0)
-        self.assertEqual(status, "GREEN")
+    def test_exactly_at_the_floor_is_not_red_and_one_below_is(self):
+        self.assertEqual(voas.apply_reach_verdict(self.art(discord=self.s(40, 36)), T0, self.TH)[0], "GREEN")
+        self.assertEqual(voas.apply_reach_verdict(self.art(discord=self.s(40, 35)), T0, self.TH)[0], "RED")
 
-    def test_a_thin_sample_is_cannot_know_even_when_every_link_misses(self):
-        status, ev = voas.apply_reach_verdict(self.art(discord={"measured": 5, "live": 0}), T0)
+    def test_under_the_minimum_is_cannot_know_even_when_every_measured_link_is_dead(self):
+        # Planted: a reader on the hourly rule (minimum 20) calls 39 of 39 dead RED; the day's
+        # pool is one short of its minimum and says so, with the unread share beside it.
+        status, ev = voas.apply_reach_verdict(self.art(discord=self.s(39, 0, unread={"login-walled": 150})), T0, self.TH)
         self.assertEqual(status, "YELLOW")
-        self.assertIn("thin sample", ev)
+        self.assertIn("discord: cannot know (39 readable of 189 sampled in 24h, minimum 40); unread 150 of 189: login-walled 150", ev)
 
     def test_a_missing_surface_is_cannot_know(self):
         art = self.art()
         del art["surfaces"]["boards"]
-        status, ev = voas.apply_reach_verdict(art, T0)
+        status, ev = voas.apply_reach_verdict(art, T0, self.TH)
         self.assertEqual(status, "YELLOW")
-        self.assertIn("boards: cannot know", ev)
+        self.assertIn("boards: cannot know (nothing measured)", ev)
 
     def test_an_unreadable_artifact_is_cannot_know(self):
         for art in (None, {}, "x", []):
-            status, ev = voas.apply_reach_verdict(art, T0)
+            status, ev = voas.apply_reach_verdict(art, T0, self.TH)
             self.assertEqual(status, "YELLOW", art)
             self.assertIn("unmeasured", ev)
 
     def test_a_stale_or_undated_artifact_is_cannot_know(self):
-        status, ev = voas.apply_reach_verdict(self.art(age_min=300), T0)
-        self.assertEqual(status, "YELLOW")
-        self.assertIn("300 min old", ev)
-        status, ev = voas.apply_reach_verdict({"surfaces": {}}, T0)
-        self.assertEqual(status, "YELLOW")
-        self.assertIn("undated", ev)
+        status, ev = voas.apply_reach_verdict(self.art(age_min=300), T0, self.TH)
+        self.assertEqual((status, "300 min old" in ev), ("YELLOW", True))
+        status, ev = voas.apply_reach_verdict({"version": 2, "surfaces": {}}, T0, self.TH)
+        self.assertEqual((status, "undated" in ev), ("YELLOW", True))
+
+    def test_the_hourly_shape_is_cannot_know_never_a_verdict_on_one_hour(self):
+        hourly = {"generated_at": T0.isoformat(), "floor": 0.9,
+                  "surfaces": {"discord": {"measured": 30, "live": 30}, "boards": {"measured": 30, "live": 28}}}
+        status, ev = voas.apply_reach_verdict(hourly, T0, self.TH)
+        self.assertEqual((status, "not the day's pool" in ev), ("YELLOW", True))
+
+    def test_a_surface_note_is_carried(self):
+        status, ev = voas.apply_reach_verdict(
+            self.art(discord=self.s(44, 41, note="the Discord mirror is 200 minutes old")), T0, self.TH)
+        self.assertEqual((status, "the Discord mirror is 200 minutes old" in ev), ("GREEN", True))
+
+    def test_a_bool_or_float_count_is_cannot_know_never_a_verdict(self):
+        for bad in (True, 44.0, "44"):
+            status, ev = voas.apply_reach_verdict(self.art(discord=self.s(44, 10) | {"measured": bad}), T0, self.TH)
+            self.assertEqual((status, "discord: cannot know" in ev), ("YELLOW", True), bad)
+
+    def test_the_boards_minimum_is_its_own(self):
+        status, ev = voas.apply_reach_verdict(self.art(boards=self.s(119, 119)), T0, self.TH)
+        self.assertEqual((status, "boards: cannot know (119 readable of 119 sampled in 24h, minimum 120)" in ev), ("YELLOW", True))
+        status, ev = voas.apply_reach_verdict(self.art(boards=self.s(120, 119)), T0, self.TH)
+        self.assertEqual((status, "boards 119/120 = 99% in 24h" in ev), ("GREEN", True))
+
+    def test_a_threshold_value_of_the_wrong_type_falls_back_to_the_standing_number(self):
+        wrong = {"apply_reach": {"floor": "0.9", "window_h": 24, "min_pool": {"discord": "40", "boards": 120}}}
+        self.assertEqual(voas.apply_reach_verdict(self.art(discord=self.s(40, 36)), T0, wrong)[0], "GREEN")
+        self.assertEqual(voas.apply_reach_verdict(self.art(discord=self.s(40, 35)), T0, wrong)[0], "RED")
+
+    def test_the_thresholds_come_from_the_file_beside_the_verifier(self):
+        ar = voas._out_thresholds()["apply_reach"]
+        self.assertEqual((ar["floor"], ar["window_h"], ar["min_pool"]["discord"], ar["min_pool"]["boards"]),
+                         (0.90, 24, 40, 120))
+
+    def test_a_partial_or_unreadable_section_falls_back_to_the_defaults_and_still_judges(self):
+        self.assertEqual(voas.apply_reach_verdict(self.art(), T0, {})[0], "GREEN")
+        self.assertEqual(voas.apply_reach_verdict(self.art(discord=self.s(44, 10)), T0, {"apply_reach": "unreadable"})[0], "RED")
 
 
 class ApplyReachModuleTest(unittest.TestCase):
@@ -899,11 +955,11 @@ class ApplyReachModuleTest(unittest.TestCase):
             rc = mod.self_test()
         self.assertEqual(rc, 0, out.getvalue())
 
-    def test_the_floor_the_verifier_judges_is_the_one_the_sampler_publishes(self):
+    def test_the_sampler_judges_nothing_the_floor_has_one_home(self):
         spec = importlib.util.spec_from_file_location("apply_reach", pathlib.Path(__file__).parent / "apply_reach.py")
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        self.assertEqual(voas._APPLY_REACH["floor"], mod.FLOOR)
+        self.assertFalse(hasattr(mod, "FLOOR"), "the sampler measures; the verifier judges, on the thresholds file alone")
 
 
 class ReadmeCadenceCopyTest(unittest.TestCase):

@@ -18,10 +18,12 @@ The published set (since 2026-12-23, operator word on OUT-SCOPE-CLEANUP-1):
   asset_drift -> consumer assets equal the job-board-assets manifest, presence-RED
   discord_conformance -> posting latency/miss/repost/routing/verifier-liveness classes;
     MONITORING ONLY, never mutates posting
-  apply_reach -> the share of sampled Apply links on Discord and on the boards that reach
-    the employer (out-apply-reach.yml); RED under 90 percent on a full sample, YELLOW on a
-    thin, missing or stale sample, never a green zero
-  security -> Dependabot alerts in the two runner repos; leaves when INF's own read is live
+  apply_reach -> the share of the Apply links Discord and the boards printed over the last day
+    that reach the employer (out-apply-reach.yml keeps the day of readings); RED under the
+    floor on a pool at or above its minimum, "cannot know" under the minimum, and every line
+    names the links the sampler could not read, by class; never a green zero
+Retired 2026-12-27: security (INF's hourly Dependabot read has covered seven repos since
+  2026-12-24; operator word 2026-12-23 on OUT-SCOPE-CLEANUP-1).
 Retired 2026-12-23, none printed by the lane check and none acted on: verification,
   monitoring, performance, infrastructure, configuration, discoverability, documentation,
   change_mgmt. content_quality and coordination stay OMITTED (subjective).
@@ -34,7 +36,6 @@ from concurrent.futures import ThreadPoolExecutor
 
 NOW = datetime.datetime.now(datetime.timezone.utc)
 PROXY = "https://zjp-data-proxy.wild-queen-069e.workers.dev/data"
-REPOS = ["zapplyjobs/jobs-data-2026", "zapplyjobs/job-board-processing"]
 ORG = "zapplyjobs"
 REGISTRY = ".github/scripts/processing/lib/board-registry.json"  # membership single source (OUT-BOARDLIST-SINGLE-SOURCE-1)
 
@@ -74,21 +75,6 @@ def guard_artifact():
         return json.loads(raw)
     except Exception:
         return None
-
-def green_if(cond): return "GREEN" if cond else "RED"
-
-
-def c_security():
-    crit = opens = 0; failed = []
-    for repo in REPOS:
-        alerts = gh_json(["api", f"repos/{repo}/dependabot/alerts", "-q", '[.[] | select(.state=="open")]'])
-        if alerts is None:
-            failed.append(repo); continue   # api failure — don't false-GREEN ("0 alerts")
-        opens += len(alerts)
-        crit += sum(1 for a in alerts if (a.get("security_advisory", {}) or {}).get("severity") in ("critical", "high"))
-    if failed:
-        return "YELLOW", f"unable to verify {failed} (dependabot api); {opens} open / {crit} critical in the rest", "gh-api:dependabot"
-    return green_if(crit == 0), f"{opens} open alerts, {crit} critical/high", "gh-api:dependabot"
 
 
 def c_data_quality():
@@ -180,7 +166,7 @@ _CADENCE_FAST_RE = re.compile(r"\b(?<!not\s)updated\s+(every\s+\d+\s*(?:min|minu
 
 def check_cadence_copy(repo, body, repo_meta, is_pipeline, now_utc=None):
     """A board README's header must not claim a cadence its pushes contradict. Ported from
-    the session sweep (out-board-truth.py, retired 2026-12-23). Reads the header only (before
+    the retired session sweep of 2026-12-23. Reads the header only (before
     the first table separator, at most 55 lines), ignores negated claims, and skips the
     freshness math when the repo metadata is missing. Returns (fails, warns)."""
     fails, warns = [], []
@@ -276,7 +262,7 @@ def _truth_one(repo, is_pipeline, pipeline_names):
     return fails, warns
 
 def c_readme_truth():
-    # Ported from the session sweep (out-board-truth.py, retired 2026-12-23) -> CI hourly.
+    # Ported from the retired session sweep (2026-12-23) -> CI hourly.
     # Catches the "looks broken to a visitor" class the day it happens, not at the next
     # session touch: images, cover, month-age tokens, cross-promo links, description, and
     # the header's cadence copy against the repo's last push. Asset drift is c_asset_drift.
@@ -298,7 +284,7 @@ def c_readme_truth():
 
 def c_asset_drift():
     # PHASE2 leg-2 (D148 port; design verdict Phase2Judge 2026-11-10): the unported check #6 of
-    # session out-board-truth.py - sha-equality of every job-board-assets MANIFEST.json-declared
+    # retired session sweep - sha-equality of every job-board-assets MANIFEST.json-declared
     # target against the asset canon. Presence-based instant-RED (NOT the leg-1 worsening class):
     # drift is binary and each instance is visitor-visible breakage (broken covers/listings
     # banners on live boards). Canon shas come from the manifest's own git_blob_sha field
@@ -379,28 +365,51 @@ def _supabase_live(ids):
             lookup[sid] = lookup.get(sid, False) or bool(row.get("is_active"))
     return lookup
 
-def _canary_thresholds():
-    # Registry-driven canary thresholds (PHASE2 leg-3, D148): one versioned JSON the hourly
-    # verifier reads verbatim. Operator word -> JSON edit -> the verifier re-points; no code
-    # change (D147 AlarmDoctrineResearcher choice 5). Defaults below mirror the pre-file law.
+THRESHOLDS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "out-canary-thresholds.json")
+_THRESHOLDS_DEFAULT = {
+    "rider_threshold": 0.70, "escalation_class": "yellow", "history_depth": 72,
+    "apply_reach": {"floor": 0.90, "window_h": 24, "min_pool": {"discord": 40, "boards": 120}, "max_age_min": 150}}
+
+def _out_thresholds():
+    """One versioned JSON for every constant the operator words for OUT (the canary's since the
+    D163 re-anchor; apply_reach's since 2026-12-27): the hourly verifier reads it verbatim.
+    Operator word -> JSON edit -> the verifier re-points; no code change. The defaults below
+    mirror the file and stand in only when a section is unreadable, which the evidence then says."""
+    t = dict(_THRESHOLDS_DEFAULT)
     try:
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "out-canary-thresholds.json")) as f:
-            t = json.load(f)
-        if isinstance(t, dict) and t.get("rider_threshold"):
-            return t
+        with open(THRESHOLDS_FILE) as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            t.update(loaded)
     except Exception:
         pass
-    return {"rider_threshold": 0.70, "escalation_class": "yellow", "history_depth": 72}
+    t["apply_reach"] = _apply_reach_th(t)
+    return t
+
+def _apply_reach_th(th=None):
+    """The apply_reach section, whole: the file's when th is None, else the given section over the
+    defaults, so a partial or unreadable section still judges on the standing numbers."""
+    base = _THRESHOLDS_DEFAULT["apply_reach"]
+    given = (_out_thresholds() if th is None else th).get("apply_reach")
+    given = given if isinstance(given, dict) else {}
+    number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    ar = {**base, **{k: v for k, v in given.items() if k != "min_pool" and number(v)}}
+    mp = given.get("min_pool") if isinstance(given.get("min_pool"), dict) else {}
+    ar["min_pool"] = {**base["min_pool"], **{k: v for k, v in mp.items() if number(v)}}
+    return ar
+
+def _canary_thresholds():
+    return _out_thresholds()
 
 def score_liveness(canary, lookup, th):
-    """Pure scoring core (D163 re-anchor bundle, row OUT-CANARY-REANCHOR-BUILD-1; fixtures drive
-    it workspace-side - this repo carries no test harness). Returns (reds, parts, scores, detail)
-    where detail[name] = {live, known, missing, frac}. Alarm law (operator word 2026-11-14):
-    RED iff a surface reads below alarm_floor (the boundary moved BELOW the accepted baseline
-    band) OR a surface misses >= missing_fire sampled ids (the already-collected
-    missing_from_jobs removal signature: quiet baseline 0-1, fire >=4). In-band readings stay
-    off the alarm channel and carry an in-band note. alarm_floor is PROVISIONAL until the
-    11-20 recalibration ratifies constants by JSON edit (data, never code)."""
+    """Pure scoring core (the D163 re-anchor bundle; pinned by LivenessCanaryAfterRetirementTest
+    in this folder, gate-wired). Returns (reds, parts, scores, detail) where
+    detail[name] = {live, known, missing, frac}. Alarm law (operator word 2026-11-14): RED iff a
+    surface reads below alarm_floor (the boundary sits BELOW the accepted baseline band) OR a
+    surface misses >= missing_fire sampled ids (the missing_from_jobs removal signature: quiet
+    baseline 0-1, fire >=4). In-band readings stay off the alarm channel and carry an in-band
+    note that names the band as a known gap. alarm_floor 0.60 is STANDING since 2026-12-03
+    (out-canary-thresholds.json, the only home of these constants; data, never code)."""
     alarm_floor = th.get("alarm_floor", th.get("rider_threshold", 0.70))
     missing_fire = th.get("missing_fire", 4)
     reds, parts, scores, detail = [], [], {}, {}
@@ -419,7 +428,7 @@ def score_liveness(canary, lookup, th):
         band = th.get("accepted_band") or [0.69, 0.82]
         in_band = bool(band[0] <= frac <= band[1])
         parts.append(f"{name} {frac:.2f} ({live}/{len(known)}, missing {missing}"
-                     + (", in accepted band" if in_band else "") + ")")
+                     + (f", in the accepted band {band[0]:.2f}-{band[1]:.2f}, a known gap not health (dev list items 21 and 28)" if in_band else "") + ")")
         scores[name] = frac
         if frac < alarm_floor:
             reds.append(f"{name} {frac:.2f} below alarm floor {alarm_floor}")
@@ -508,10 +517,10 @@ def c_liveness_canary():
                f"class yellow: session adjudication, not a page)")
     return status, ev, "supabase-rest+R2"
 
-# ── semantic_conformance rider (D146-cont; design: workspace state/generated/out_conformance_port_design_2026-11-06.md) ──
-# CI owns gated legs 1+2 of out-semantic-conformance.js (legs 3/4 + judgment disposals stay
-# session-side weekly). RED on WORSENING, not presence: leg-2 has been non-zero since 10-18
-# (OUT-SJD-VISA-DERIVATION-1 carries the fix wait), so zero-tolerance hourly RED pages nobody
+# ── semantic_conformance (the session monitor's port; legs 1+2 are CI's since 2026-11) ──
+# CI owns legs 1+2 of the visa-label conformance check (the monitor's legs 3/4 and its judgment
+# disposals retired with it on 2026-12-23). RED on WORSENING, not presence: leg-2 has been
+# non-zero since 10-18 (the fix is the dev team's: the one dev-team file, items 6 and 7), so
 # usefully. Trigger: deduped leg-2 RATE, 2-strike ceiling, like-for-like denominator guard,
 # era-aware zero-tolerance (resumes the session script's own gate law once the defect clears).
 # Leg-1 (OUT-side artifact) is judged by ROW across readings, not by count in one reading
@@ -523,9 +532,9 @@ def c_liveness_canary():
 _CONF = {"sample": 400, "companies": 150, "min_matched": 60, "ceiling": 0.25,
          "l4l": 0.20, "degrade_share": 0.20, "budget_s": 240,
          "landing": "https://zapply.jobs/api/jobs",
-         # Owner is a durable surface (module, lane, carrier line), never a task row: task rows close.
+         # Owner is a durable surface (module, lane, the one dev-team file), never a task row: task rows close.
          "owner": {"module": "OUT", "lane": "visa signal conformance (leg-2 landing labels)",
-                  "carrier": "OUT-SJD-VISA-DERIVATION-1", "fix_owner": "dev team (DEV_TEAM_LIST items 6-7)"}}
+                  "fix_owner": "dev team (DEV_TEAM_LIST_file_2026-12-08.md items 6-7)"}}
 # Discord conformance thresholds (D148; contract SLA "within ~15 min of pool update" now
 # measured - the soft contract number is codified here, flagged for the operator's quarterly
 # threshold-audit visibility and the 11-16 decision pass; measurement only, no behavior change).
@@ -928,7 +937,7 @@ def c_semantic_conformance():
         }
         return "RED", f"unmeasured: {str(e)[:160]} | " \
                       f"owner: {'; '.join(f'{k}={v}' for k, v in _CONF['owner'].items())}", \
-            "py-port:legs1+2 of out-semantic-conformance.js (legs3+4 stay session-side)"
+            "ci:verify-out-aspect-status.py legs 1+2 (visa label conformance)"
     # OUT-SEMCONF-LEG1-PROPWINDOW-2: persistence by ROW. The previous reading's disagreeing ids
     # are re-tested explicitly against the full artifact (the 400-sample is re-drawn on nearly
     # every build, so a sampler hit is luck, not a test). Still wrong -> this reading REDs as
@@ -996,7 +1005,7 @@ def c_semantic_conformance():
           f"leg2 {leg2['mismatches']}/{leg2['compared']} distinct ({rate:.1%}) "
           f"prev {prev_txt} | trigger {trigger} | "
           f"owner: {'; '.join(f'{k}={v}' for k, v in _CONF['owner'].items())} | {reason}")
-    return status, ev, "py-port:legs1+2 of out-semantic-conformance.js (legs3+4 stay session-side)"
+    return status, ev, "ci:verify-out-aspect-status.py legs 1+2 (visa label conformance)"
 
 def _runs_full(repo, workflow, limit, fields="status,conclusion,createdAt,startedAt,updatedAt,event"):
     out = gh_json(["run", "list", "-R", repo, "-w", workflow, "-L", str(limit),
@@ -1202,41 +1211,54 @@ def c_discord_conformance():
     }
     return status, ev, "gh-api:runs+R2:discord-verification+supabase:expected-channels"
 
-_APPLY_REACH = {"min_measured": 20, "floor": 0.90, "max_age_min": 150}
 _APPLY_REACH_SURFACES = ("discord", "boards")
 
-def apply_reach_verdict(art, now=None):
-    """Pure. One line per surface. RED only on a surface whose full sample (at or above the
-    minimum) reaches the employer on fewer than 90 percent of its links. A thin sample, a
-    missing surface or a stale artifact is YELLOW and says so: never a green zero."""
+
+def apply_reach_verdict(art, now=None, th=None):
+    """Pure. One line per surface over the sampler's day of readings (operator word 2026-12-25,
+    RULINGS.md): RED only on a surface whose measured pool is at or above its minimum and
+    reaches the employer on fewer than the floor. Under the minimum, a missing surface, the
+    hourly shape, an unreadable or a stale artifact is YELLOW and says so: never a green zero.
+    Every line carries the unread share, so blindness is published, never hidden."""
     now = now or NOW
+    ar = _apply_reach_th(th)
+    floor, window_h, max_age = ar["floor"], ar["window_h"], ar["max_age_min"]
     if not isinstance(art, dict):
         return "YELLOW", "out-apply-reach.json unreachable (reach unmeasured)"
     try:
         age = (now - datetime.datetime.fromisoformat(str(art.get("generated_at", "")).replace("Z", "+00:00"))).total_seconds() / 60
     except Exception:
         age = None
-    if age is None or age < -5 or age > _APPLY_REACH["max_age_min"]:
+    if age is None or age < -5 or age > max_age:
         return "YELLOW", f"out-apply-reach.json {'undated' if age is None else f'{age:.0f} min old'} (reach unmeasured)"
-    surfaces = art.get("surfaces") or {}
+    if art.get("version") != 2 or not isinstance(art.get("surfaces"), dict):
+        return "YELLOW", ("out-apply-reach.json is not the day's pool (an hourly sample, or a shape this verifier "
+                          "does not know): reach unmeasured")
     lines, red, unknown = [], [], 0
     for name in _APPLY_REACH_SURFACES:
-        s = surfaces.get(name) or {}
+        s = art["surfaces"].get(name) or {}
         measured, live = s.get("measured"), s.get("live")
-        if not isinstance(measured, int) or not isinstance(live, int) or measured <= 0:
+        readable = all(isinstance(x, int) and not isinstance(x, bool) for x in (measured, live))
+        note = f"; {s['note']}" if s.get("note") else ""
+        unread = ", ".join(f"{k} {v}" for k, v in list((s.get("unread_classes") or {}).items())[:2])
+        unread = f"unread {s.get('uncertain', 0)} of {s.get('sampled', 0)}" + (f": {unread}" if unread else "")
+        minimum = ar["min_pool"].get(name, 0)
+        if not readable or measured <= 0:
             unknown += 1
-            lines.append(f"{name}: cannot know ({s.get('reason') or 'nothing measured'})")
+            lines.append(f"{name}: cannot know ({s.get('reason') or s.get('note') or 'nothing measured'}); {unread}")
+            continue
+        if measured < minimum:
+            unknown += 1
+            lines.append(f"{name}: cannot know ({measured} readable of {s.get('sampled', measured)} sampled in "
+                         f"{window_h}h, minimum {minimum}); {unread}")
             continue
         share = live / measured
-        if measured < _APPLY_REACH["min_measured"]:
-            unknown += 1
-            lines.append(f"{name}: {live}/{measured} thin sample, not judged")
-        elif share < _APPLY_REACH["floor"]:
-            red.append(f"{name} {live}/{measured} = {share:.0%}")
-        else:
-            lines.append(f"{name} {live}/{measured} = {share:.0%}")
+        dead_by = ", ".join(f"{k} {v}" for k, v in list((s.get("dead_by_family") or {}).items())[:2])
+        dead = f"; dead {measured - live}" + (f" ({dead_by})" if dead_by else "") if measured > live else ""
+        line = f"{name} {live}/{measured} = {share:.0%} in {window_h}h" + dead + "; " + unread + note
+        (red if share < floor else lines).append(line)
     if red:
-        return "RED", "under the 90% floor: " + "; ".join(red + [l for l in lines if l not in red])
+        return "RED", f"under the {floor:.0%} floor: " + "; ".join(red + lines)
     if unknown:
         return "YELLOW", "; ".join(lines)
     return "GREEN", "; ".join(lines)
@@ -1247,7 +1269,7 @@ def c_apply_reach():
     return status, evidence, "proxy:out-apply-reach"
 
 CHECKS = {
-    "security": c_security, "data_quality": c_data_quality,
+    "data_quality": c_data_quality,
     "readme_truth": c_readme_truth, "liveness_canary": c_liveness_canary,
     "semantic_conformance": c_semantic_conformance,
     "asset_drift": c_asset_drift, "discord_conformance": c_discord_conformance,
