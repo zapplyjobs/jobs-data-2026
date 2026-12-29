@@ -124,7 +124,10 @@ def c_data_quality():
                 dt = dt.replace(tzinfo=datetime.timezone.utc)
             age_h = (NOW - dt).total_seconds() / 3600
             if age_h > 48:
-                issues.append(("warn", f"liveness guard artifact stale ({age_h:.0f}h old)"))
+                # The scoreboard's RED arm (OUT.md section 5, pillar 1, ratified 2026-12-12): a guard
+                # two days old means the sjd build has been frozen for two days. This warned until
+                # 2026-12-29 and check 40 pages REDs only, so nobody was told (OUT-AUDIT-SCOPE-1, F-31).
+                issues.append(("red", f"liveness guard artifact stale ({age_h:.0f}h old, >48h)"))
             matched = lg.get("full_time_db_matched") or 0
             dropped = lg.get("full_time_dropped_db_dead")
             # Bands on THIS metric's own basis (dropped/matched): healthy live reading
@@ -1214,12 +1217,27 @@ def c_discord_conformance():
 _APPLY_REACH_SURFACES = ("discord", "boards")
 
 
+def _unread_text(s):
+    """`unread 49 of 179: class 32, class 10, …`: every class in the sampler's order (largest
+    first), the boards whose README could not be read named beside their class. The line kept
+    the two largest only until 2026-12-29 and so dropped the worst class on the boards surface
+    (OUT-AUDIT-SCOPE-1, F-20)."""
+    names = ", ".join(str(b) for b in (s.get("boards_unreadable") or []) if b)
+    classes = s.get("unread_classes") or {}
+    text = ", ".join(f"{k} {v}" + (f" (README unreadable: {names})" if k == "unreadable surface" and names else "")
+                     for k, v in classes.items())
+    if names and "unreadable surface" not in classes:
+        text = f"{text} (README unreadable: {names})" if text else f"README unreadable: {names}"
+    return f"unread {s.get('uncertain', 0)} of {s.get('sampled', 0)}" + (f": {text}" if text else "")
+
+
 def apply_reach_verdict(art, now=None, th=None):
     """Pure. One line per surface over the sampler's day of readings (operator word 2026-12-25,
     RULINGS.md): RED only on a surface whose measured pool is at or above its minimum and
     reaches the employer on fewer than the floor. Under the minimum, a missing surface, the
     hourly shape, an unreadable or a stale artifact is YELLOW and says so: never a green zero.
-    Every line carries the unread share, so blindness is published, never hidden."""
+    Every line carries the unread share by every class, the unreadable boards named, so blindness
+    is published, never hidden."""
     now = now or NOW
     ar = _apply_reach_th(th)
     floor, window_h, max_age = ar["floor"], ar["window_h"], ar["max_age_min"]
@@ -1240,8 +1258,7 @@ def apply_reach_verdict(art, now=None, th=None):
         measured, live = s.get("measured"), s.get("live")
         readable = all(isinstance(x, int) and not isinstance(x, bool) for x in (measured, live))
         note = f"; {s['note']}" if s.get("note") else ""
-        unread = ", ".join(f"{k} {v}" for k, v in list((s.get("unread_classes") or {}).items())[:2])
-        unread = f"unread {s.get('uncertain', 0)} of {s.get('sampled', 0)}" + (f": {unread}" if unread else "")
+        unread = _unread_text(s)
         minimum = ar["min_pool"].get(name, 0)
         if not readable or measured <= 0:
             unknown += 1
@@ -1253,7 +1270,7 @@ def apply_reach_verdict(art, now=None, th=None):
                          f"{window_h}h, minimum {minimum}); {unread}")
             continue
         share = live / measured
-        dead_by = ", ".join(f"{k} {v}" for k, v in list((s.get("dead_by_family") or {}).items())[:2])
+        dead_by = ", ".join(f"{k} {v}" for k, v in (s.get("dead_by_family") or {}).items())
         dead = f"; dead {measured - live}" + (f" ({dead_by})" if dead_by else "") if measured > live else ""
         line = f"{name} {live}/{measured} = {share:.0%} in {window_h}h" + dead + "; " + unread + note
         (red if share < floor else lines).append(line)
@@ -1264,9 +1281,11 @@ def apply_reach_verdict(art, now=None, th=None):
     return "GREEN", "; ".join(lines)
 
 def c_apply_reach():
-    art = proxy_json("out-apply-reach.json") or _r2_json("data/out-apply-reach.json")
+    art, source = proxy_json("out-apply-reach.json"), "proxy:out-apply-reach"
+    if not art:
+        art, source = _r2_json("data/out-apply-reach.json"), "r2:data/out-apply-reach.json"
     status, evidence = apply_reach_verdict(art)
-    return status, evidence, "proxy:out-apply-reach"
+    return status, evidence, source
 
 CHECKS = {
     "data_quality": c_data_quality,

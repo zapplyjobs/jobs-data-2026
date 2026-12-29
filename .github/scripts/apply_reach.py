@@ -481,13 +481,6 @@ def r3(s3, bucket, key):
         return None
 
 
-def unread_line(s):
-    """`unread 18 of 62: class 12, class 6`, the two largest classes by name."""
-    classes = s.get("unread_classes") or {}
-    top = ", ".join(f"{k} {v}" for k, v in list(classes.items())[:2])
-    return f"unread {s['uncertain']} of {s['sampled']}" + (f": {top}" if top else "")
-
-
 def build_artifact(s3, bucket, now):
     """One run: carry the window's readings, read what is new, summarize per surface. Reads only;
     the caller decides whether the artifact is written."""
@@ -658,7 +651,7 @@ def self_test():
                       {"verdict": "uncertain", "evidence": "status 403 (the reader is refused or rate-limited)"},
                       {"verdict": "live", "evidence": ""}])
     ok("unread readings are counted by class, largest first", (summ["measured"], summ["sampled"], list(summ["unread_classes"].items()))
-       == (1, 5, [("bot-blocked domain", 2), ("login-walled", 1), ("refused or no answer", 1)]) and unread_line(summ) == "unread 4 of 5: bot-blocked domain 2, login-walled 1")
+       == (1, 5, [("bot-blocked domain", 2), ("login-walled", 1), ("refused or no answer", 1)]))
     summ = summarize([{"verdict": "dead", "family": "workday", "evidence": "cxs S22 (closed requisition)"}, {"verdict": "live", "family": "workday", "evidence": ""}])
     ok("dead readings name their family and evidence", summ["dead_by_family"] == {"workday": 1} and list(summ["dead_evidence"]) == ["cxs S22 (closed requisition)"])
     ok("an unreadable surface, a refused reader and an unknown shape are named apart",

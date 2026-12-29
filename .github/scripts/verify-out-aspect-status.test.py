@@ -800,6 +800,18 @@ class TestDataQualityLivenessGuard(unittest.TestCase):
         self.assertEqual(status, "RED")
         self.assertIn("DB-dead remaining 2", ev)
 
+    def test_a_stale_guard_artifact_is_red_the_scoreboard_s_arm(self):
+        # Planted (OUT-AUDIT-SCOPE-1 F-31): the scoreboard has promised RED past 48h since
+        # 2026-12-12 while the code warned, and check 40 pages REDs only, so a frozen
+        # artifact never reached anyone.
+        stale = (T0 - datetime.timedelta(hours=49)).isoformat()
+        status, ev, _ = self._run(self._base_guard(generated_at=stale))
+        self.assertEqual(status, "RED")
+        self.assertIn("liveness guard artifact stale (49h old", ev)
+        fresh = (T0 - datetime.timedelta(hours=47)).isoformat()
+        status, _, _ = self._run(self._base_guard(generated_at=fresh, internship_verdicts_age_h=6.0))
+        self.assertEqual(status, "GREEN")
+
 class PublishedAspectSetTest(unittest.TestCase):
     """The set the verifier publishes since 2026-12-23: each name has a reader that acts on it."""
 
@@ -941,6 +953,25 @@ class ApplyReachVerdictTest(unittest.TestCase):
         self.assertEqual(voas.apply_reach_verdict(self.art(), T0, {})[0], "GREEN")
         self.assertEqual(voas.apply_reach_verdict(self.art(discord=self.s(44, 10)), T0, {"apply_reach": "unreadable"})[0], "RED")
 
+    def test_every_unread_class_and_dead_family_is_printed_and_the_unreadable_boards_are_named(self):
+        # Planted (OUT-AUDIT-SCOPE-1 F-20): the line kept the two largest classes only, and on
+        # the boards surface the class it dropped was the worst one, READMEs nobody could read.
+        boards = self.s(130, 126, unread={"refused or no answer": 32, "unknown shape": 10, "bot-blocked domain": 4,
+                                          "unreadable surface": 2, "login-walled": 1},
+                        dead_by={"workday": 18, "oracle": 4, "lever": 1},
+                        boards_unreadable=["New-Grad-Data-Science-Jobs-2027", "New-Grad-IT-Jobs-2027"])
+        status, ev = voas.apply_reach_verdict(self.art(boards=boards), T0, self.TH)
+        self.assertEqual(status, "GREEN")
+        self.assertIn("dead 4 (workday 18, oracle 4, lever 1)", ev)
+        self.assertIn("unread 49 of 179: refused or no answer 32, unknown shape 10, bot-blocked domain 4, "
+                      "unreadable surface 2 (README unreadable: New-Grad-Data-Science-Jobs-2027, "
+                      "New-Grad-IT-Jobs-2027), login-walled 1", ev)
+
+    def test_unreadable_boards_are_named_even_when_their_class_is_missing(self):
+        boards = self.s(130, 126, unread={"refused or no answer": 3}, boards_unreadable=["X-Jobs"])
+        _, ev = voas.apply_reach_verdict(self.art(boards=boards), T0, self.TH)
+        self.assertIn("unread 3 of 133: refused or no answer 3 (README unreadable: X-Jobs)", ev)
+
 
 class ApplyReachModuleTest(unittest.TestCase):
     """The sampler's pure parts (apply_reach.py, its own self-test), run by the gate through this file."""
@@ -960,6 +991,21 @@ class ApplyReachModuleTest(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         self.assertFalse(hasattr(mod, "FLOOR"), "the sampler measures; the verifier judges, on the thresholds file alone")
+
+    def test_the_published_source_names_the_path_that_answered(self):
+        # Planted (OUT-AUDIT-SCOPE-1 F-24): the label said "proxy" even when only R2 answered.
+        art = {"version": 2, "generated_at": voas.NOW.isoformat(), "surfaces": {}}
+        orig_proxy, orig_r2 = voas.proxy_json, voas._r2_json
+        try:
+            voas.proxy_json, voas._r2_json = (lambda path: art), (lambda key: None)
+            self.assertEqual(voas.c_apply_reach()[2], "proxy:out-apply-reach")
+            voas.proxy_json, voas._r2_json = (lambda path: None), (lambda key: art)
+            self.assertEqual(voas.c_apply_reach()[2], "r2:data/out-apply-reach.json")
+            voas._r2_json = lambda key: None
+            status, _, source = voas.c_apply_reach()
+            self.assertEqual((status, source), ("YELLOW", "r2:data/out-apply-reach.json"))
+        finally:
+            voas.proxy_json, voas._r2_json = orig_proxy, orig_r2
 
 
 class ReadmeCadenceCopyTest(unittest.TestCase):
