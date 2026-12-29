@@ -14,6 +14,13 @@ import json, os, subprocess, urllib.request, datetime, sys
 NOW = datetime.datetime.now(datetime.timezone.utc)
 PROXY = "https://zjp-data-proxy.wild-queen-069e.workers.dev/data"
 SUP_REPO = "zapplyjobs/job-board-aggregator"
+# The gate that runs the aggregator's suite since the ruling of 2026-12-13 (RULINGS.md 2026-12-13 INF):
+# the private repos' ci-gate runs on dispatch only; the public engine runner's gate.yml runs the full
+# aggregator suite, company-list tests included, on every push and pin bump. Until 2026-12-29 the
+# verification and change_mgmt legs read the retired ci-gate: one printed GREEN on a success sixteen
+# days old, the other RED on the manual-only trigger the ruling itself chose (SUP-AUDIT-WHOLE-LANE-1, J-13).
+SUP_GATE_REPO = "zapplyjobs/jobs-aggregator-engine"
+SUP_GATE_WORKFLOW = "gate.yml"
 # INF-ALERT-STANDINGRED-1 re-baseline (2026-10-21): jobs-aggregator-private removed — it sat in
 # BOTH INF_REPOS (verify-inf) and SUP_REPOS, so the two security aspects reported identical counts
 # by construction (the 08-16 identical-counts class, settled 10-09). INF's verifier still covers it.
@@ -188,7 +195,7 @@ def _age_h(run, now):
 
 
 def verification_decision(runs, now):
-    """Pure ci-gate verdict for c_verification (unit-tested in gate.yml,
+    """Pure gate verdict for c_verification (unit-tested in gate.yml,
     DASH-verifier test pattern). SUP-WINDOWDECAY-1: RED whenever the LATEST
     completed run is non-success (fail-success-fail flaps stay RED). With a
     green head, failures in the window decay to GREEN once older than
@@ -196,12 +203,12 @@ def verification_decision(runs, now):
     aspect RED forever on a quiet repo (3rd freeze occurrence 2026-11-09;
     08-09 tag, 10-28 disposition). Unparseable fail ages never decay."""
     if not runs:
-        return "RED", "no completed ci-gate runs found"
+        return "RED", "no completed gate runs found"
     latest = runs[0]
     n_fails = sum(1 for r in runs if r.get("conclusion") != "success")
     date = str(latest.get("createdAt", ""))[:10]
     if latest.get("conclusion") != "success":
-        return "RED", f"last ci-gate {latest.get('conclusion')} ({date}), {n_fails} fail in last 3"
+        return "RED", f"last gate run {latest.get('conclusion')} ({date}), {n_fails} fail in last 3"
     fresh = []
     for r in runs:
         if r.get("conclusion") == "success":
@@ -211,16 +218,17 @@ def verification_decision(runs, now):
             fresh.append((r, age))
     if not fresh:
         detail = f"{n_fails} fail in last 3, all decayed (>48h old)" if n_fails else "0 fail in last 3"
-        return "GREEN", f"last ci-gate success ({date}), {detail}"
+        return "GREEN", f"last gate success ({date}), {detail}"
     ages = ", ".join("age unknown" if a is None else f"{a:.0f}h old" for _, a in fresh)
-    return "RED", f"last ci-gate success ({date}), {n_fails} fail in last 3 within 48h ({ages})"
+    return "RED", f"last gate success ({date}), {n_fails} fail in last 3 within 48h ({ages})"
 
 
 def c_verification():
-    """CI Gate on job-board-aggregator succeeds (validates company-list + repo)."""
-    runs = gh_runs(SUP_REPO, workflow="ci-gate.yml", limit=3)
+    """The gate that runs the aggregator's suite at the engine's pin (and so validates
+    company-list.json) succeeds on its latest completed run."""
+    runs = gh_runs(SUP_GATE_REPO, workflow=SUP_GATE_WORKFLOW, limit=3)
     status, evidence = verification_decision(runs, NOW)
-    return status, evidence, "gh-api:CI"
+    return status, evidence, f"gh-api:{SUP_GATE_WORKFLOW}@jobs-aggregator-engine"
 
 
 def _artifact_staleness(label, key):
@@ -401,16 +409,22 @@ def c_documentation():
     return "RED", "no commits found", "gh-api:commits"
 
 
-def c_change_mgmt():
-    """ci-gate triggers on push — SDLC enforcement proxy (non-redundant with verification).
+def change_mgmt_decision(yaml_text):
+    """Pure: does the gate that runs the aggregator's suite auto-trigger on push?
     Verification checks the RESULT (pass/fail); this checks ENFORCEMENT (auto-trigger)."""
-    import base64
-    content = gh_json(["api", f"/repos/{SUP_REPO}/contents/.github/workflows/ci-gate.yml"])
-    if not content or "message" in content:
-        return "RED", "ci-gate.yml not found", "gh-api:repo-contents"
-    yaml_text = base64.b64decode(content.get("content", "")).decode("utf-8", errors="replace")
     has_push = "push:" in yaml_text
-    return green_if(has_push), f"ci-gate {'auto-triggers on push' if has_push else 'manual-only'} — enforcement proxy", "gh-api:repo-contents"
+    evidence = f"aggregator-suite gate (engine {SUP_GATE_WORKFLOW}) {'auto-triggers on push' if has_push else 'manual-only'} — enforcement proxy"
+    return green_if(has_push), evidence
+
+
+def c_change_mgmt():
+    import base64
+    content = gh_json(["api", f"/repos/{SUP_GATE_REPO}/contents/.github/workflows/{SUP_GATE_WORKFLOW}"])
+    if not content or "message" in content:
+        return "RED", f"{SUP_GATE_WORKFLOW} not found", "gh-api:repo-contents"
+    yaml_text = base64.b64decode(content.get("content", "")).decode("utf-8", errors="replace")
+    status, evidence = change_mgmt_decision(yaml_text)
+    return status, evidence, "gh-api:repo-contents"
 
 
 CI_CHECKS = {

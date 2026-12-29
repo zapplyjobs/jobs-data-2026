@@ -76,8 +76,7 @@ jobs:
           pip install -q boto3
           python3 -c "import boto3, os; s3 = boto3.client('s3', region_name='auto', endpoint_url=os.environ['R2_ENDPOINT'], aws_access_key_id=os.environ['R2_ACCESS_KEY_ID'], aws_secret_access_key=os.environ['R2_SECRET_ACCESS_KEY']); s3.download_file(os.environ['R2_BUCKET_NAME'], 'data/jobs-metadata.json', '.github/data/jobs-metadata.json'); print('Downloaded jobs-metadata.json')"
 
-      - name: Download previous board-parity artifact from R2 (history)
-        continue-on-error: true
+      - name: Download previous board-parity artifact from R2 (history; outcome-gated — SUP-AUDIT-WHOLE-LANE-1 J-1)
         env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -85,7 +84,23 @@ jobs:
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
         run: |
           pip install -q boto3
-          python3 -c "import boto3, os; s3 = boto3.client('s3', region_name='auto', endpoint_url=os.environ['R2_ENDPOINT'], aws_access_key_id=os.environ['R2_ACCESS_KEY_ID'], aws_secret_access_key=os.environ['R2_SECRET_ACCESS_KEY']); s3.download_file(os.environ['R2_BUCKET_NAME'], 'data/sup_board_parity.json', '.github/data/sup_board_parity_prev.json'); print('Downloaded previous artifact')"
+          # Outcome-gated, as the decay workflow's downloads are: an absent previous artifact is a
+          # legitimate first run, but a transient R2 failure must fail the run. Until 2026-12-29 it was
+          # swallowed, so on a bad week the monitor ran without --prev, "diverged 2 consecutive weeks"
+          # could never confirm, and its only teeth never fired.
+          python3 -c "import boto3, os, sys
+          from botocore.exceptions import ClientError
+          s3 = boto3.client('s3', region_name='auto', endpoint_url=os.environ['R2_ENDPOINT'], aws_access_key_id=os.environ['R2_ACCESS_KEY_ID'], aws_secret_access_key=os.environ['R2_SECRET_ACCESS_KEY'])
+          try:
+              s3.download_file(os.environ['R2_BUCKET_NAME'], 'data/sup_board_parity.json', '.github/data/sup_board_parity_prev.json')
+              print('Downloaded previous board-parity artifact')
+          except ClientError as e:
+              code = e.response.get('Error', {}).get('Code', '')
+              if code in ('404', 'NoSuchKey', 'NotFound'):
+                  print('No previous sup_board_parity.json in R2 (first run) - this run has no two-week memory')
+              else:
+                  print('::error::R2 transfer failure on the previous board-parity artifact (code %s) - without it the two-week confirmation cannot run' % code)
+                  sys.exit(1)"
 
       - name: Run board-parity monitor (L2)
         id: parity
@@ -101,7 +116,6 @@ jobs:
 
       - name: Upload board-parity artifact to R2 + Storage
         if: steps.parity.outcome != 'skipped'
-        continue-on-error: true
         env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -117,6 +131,7 @@ jobs:
             --data-binary @.github/data/sup_board_parity.json || echo "Storage mirror skipped"
 
       - name: Alert on confirmed findings (Discord)
+        id: alert
         if: steps.parity.outcome != 'skipped'
         continue-on-error: true
         env:
@@ -124,8 +139,31 @@ jobs:
           DISCORD_PIPELINE_ALERT_CHANNEL_ID: ${{ secrets.DISCORD_PIPELINE_ALERT_CHANNEL_ID }}
         run: node .github/scripts/processing/lib/sup-board-parity-alert.js
 
-      - name: Fail run on CONFIRMED parity findings (LAST step — never blocks artifact/alert)
+      - name: Fail run on CONFIRMED parity findings (never blocks artifact/alert)
         if: steps.parity.outcome == 'failure'
         run: |
           echo "::error::BOARD PARITY CONFIRMED FINDINGS — public board vs fetched diverged 2 consecutive weeks. See artifact data/sup_board_parity.json (R2+Storage)."
           exit 1
+
+      - name: "Notify #pipeline-alert when the run failed and the findings alert did not post (SUP-AUDIT-WHOLE-LANE-1 J-1)"
+        if: always()
+        env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TEAM_TOKEN }}
+          DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_PIPELINE_ALERT_CHANNEL_ID }}
+          JOB_STATUS: ${{ job.status }}
+          PARITY_OUTCOME: ${{ steps.parity.outcome }}
+          ALERT_OUTCOME: ${{ steps.alert.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$JOB_STATUS" = "success" ]; then echo "run succeeded; nothing to post"; exit 0; fi
+          if [ "$PARITY_OUTCOME" = "failure" ] && [ "$ALERT_OUTCOME" = "success" ]; then
+            echo "confirmed findings: the alert step already posted them; nothing more to post"; exit 0
+          fi
+          PAYLOAD=$(jq -nc --arg c "RED: [sup-board-parity] the weekly run ended '$JOB_STATUS' (parity step '$PARITY_OUTCOME', findings alert '$ALERT_OUTCOME'): the board-parity artifact or its alert may be missing. Run: $RUN_URL. Owner: SUP (SUP-AUDIT-WHOLE-LANE-1)." '{content:$c}')
+          HTTP=$(curl -sS -o "$RUNNER_TEMP/notify_resp.json" -w '%{http_code}' -X POST \
+            -H "Authorization: Bot ${DISCORD_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" \
+            "https://discord.com/api/v10/channels/${DISCORD_CHANNEL_ID}/messages") || HTTP=000
+          echo "notify http=$HTTP"
+          exit 0
