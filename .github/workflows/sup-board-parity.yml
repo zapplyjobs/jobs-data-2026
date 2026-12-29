@@ -156,7 +156,11 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           if [ "$JOB_STATUS" = "success" ]; then echo "run succeeded; nothing to post"; exit 0; fi
-          if [ "$PARITY_OUTCOME" = "failure" ] && [ "$ALERT_OUTCOME" = "success" ]; then
+          # The alert step exits 0 also when it had nothing to do (no artifact, or nothing confirmed),
+          # so its success alone does not prove the findings reached the channel: the artifact must hold
+          # the confirmed findings it posted (an independent review of 2026-12-29 found the gap).
+          CONFIRMED=$(jq '.confirmed_findings | length' .github/data/sup_board_parity.json 2>/dev/null || echo "-1")
+          if [ "$PARITY_OUTCOME" = "failure" ] && [ "$ALERT_OUTCOME" = "success" ] && [ "$CONFIRMED" -gt 0 ] 2>/dev/null; then
             echo "confirmed findings: the alert step already posted them; nothing more to post"; exit 0
           fi
           PAYLOAD=$(jq -nc --arg c "RED: [sup-board-parity] the weekly run ended '$JOB_STATUS' (parity step '$PARITY_OUTCOME', findings alert '$ALERT_OUTCOME'): the board-parity artifact or its alert may be missing. Run: $RUN_URL. Owner: SUP (SUP-AUDIT-WHOLE-LANE-1)." '{content:$c}')
