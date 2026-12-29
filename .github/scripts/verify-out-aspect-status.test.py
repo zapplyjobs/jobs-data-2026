@@ -732,10 +732,16 @@ class LivenessCanaryAfterRetirementTest(unittest.TestCase):
         self.assertNotIn("hc_floor", th)
         self.assertNotIn("day_rule", th)
 
-    def test_an_in_band_reading_names_the_band_as_a_known_gap(self):
-        status, ev, _, _ = self.reading(live_of_60=42)   # 0.70, inside the accepted band
+    def test_a_reading_under_the_known_gap_floor_names_the_gap(self):
+        # Operator word 2026-12-29 (D-3 b): the note prints at any reading under 0.90, not only
+        # inside the old band; a reading at or above it carries none.
+        status, ev, _, _ = self.reading(live_of_60=42)   # 0.70
         self.assertEqual(status, "GREEN")
-        self.assertIn("sjd_artifact 0.70 (42/60, missing 0, in the accepted band 0.69-0.82, a known gap not health", ev)
+        self.assertIn("sjd_artifact 0.70 (42/60, missing 0, under 0.90: a known gap not health", ev)
+        status, ev, _, _ = self.reading(live_of_60=55)   # 0.92
+        self.assertEqual(status, "GREEN")
+        self.assertIn("sjd_artifact 0.92 (55/60, missing 0)", ev)
+        self.assertNotIn("known gap", ev)
 
     def test_retired_helpers_are_gone(self):
         self.assertFalse(hasattr(voas, "_hc_watch_run"))
@@ -779,20 +785,21 @@ class TestDataQualityLivenessGuard(unittest.TestCase):
         self.assertEqual(status, "GREEN")
         self.assertIn("liveness guard armed", ev)
 
-    def test_aging_internship_verdicts_warns_before_fail_open(self):
+    def test_aging_internship_verdicts_is_red_before_fail_open(self):
+        # Operator word 2026-12-29 (D-7 a): the two verdict arms page; YELLOW had no reader.
         status, ev, _ = self._run(self._base_guard(internship_verdicts_age_h=30.0))
-        self.assertEqual(status, "YELLOW")
+        self.assertEqual(status, "RED")
         self.assertIn("18.0h to fail-open", ev)
         self.assertIn("INF-INTERN-EMPLOYER-VERDICTS-1", ev)
 
-    def test_stale_internship_verdicts_fail_open_is_yellow(self):
+    def test_stale_internship_verdicts_fail_open_is_red(self):
         status, ev, _ = self._run(self._base_guard(internship_verdicts_status="stale", internship_verdicts_age_h=52.0))
-        self.assertEqual(status, "YELLOW")
+        self.assertEqual(status, "RED")
         self.assertIn("status=stale", ev)
 
-    def test_missing_internship_verdicts_is_yellow(self):
+    def test_missing_internship_verdicts_is_red(self):
         status, ev, _ = self._run(self._base_guard(internship_verdicts_status="missing", internship_verdicts_age_h=None))
-        self.assertEqual(status, "YELLOW")
+        self.assertEqual(status, "RED")
         self.assertIn("status=missing", ev)
 
     def test_db_dead_full_time_remaining_is_red(self):

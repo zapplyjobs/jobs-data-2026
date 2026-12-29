@@ -149,11 +149,13 @@ def c_data_quality():
             v_status = lg.get("internship_verdicts_status")
             v_age = lg.get("internship_verdicts_age_h")
             if v_status is not None:
+                # Both verdict arms are RED (operator word 2026-12-29, D-7 a): YELLOW has no
+                # reader, and at 24 hours the internship gate is a day from failing open.
                 if v_status != "active":
-                    issues.append(("warn", f"internship verdicts fail-open (status={v_status}, age={v_age}h — INF-INTERN-EMPLOYER-VERDICTS-1)"))
+                    issues.append(("red", f"internship verdicts fail-open (status={v_status}, age={v_age}h — INF-INTERN-EMPLOYER-VERDICTS-1)"))
                 elif isinstance(v_age, (int, float)) and not isinstance(v_age, bool) and v_age >= 24:
                     rem = max(0.0, 48.0 - float(v_age))
-                    issues.append(("warn", f"internship verdicts aging ({float(v_age):.1f}h/48h; {rem:.1f}h to fail-open — INF-INTERN-EMPLOYER-VERDICTS-1)"))
+                    issues.append(("red", f"internship verdicts aging ({float(v_age):.1f}h/48h; {rem:.1f}h to fail-open — INF-INTERN-EMPLOYER-VERDICTS-1)"))
         except (TypeError, ValueError):
             issues.append(("warn", "liveness guard artifact has unreadable generated_at"))
     reds = [m for s, m in issues if s == "red"]
@@ -370,7 +372,7 @@ def _supabase_live(ids):
 
 THRESHOLDS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "out-canary-thresholds.json")
 _THRESHOLDS_DEFAULT = {
-    "rider_threshold": 0.70, "escalation_class": "yellow", "history_depth": 72,
+    "known_gap_floor": 0.90, "escalation_class": "yellow", "history_depth": 72,
     "apply_reach": {"floor": 0.90, "window_h": 24, "min_pool": {"discord": 40, "boards": 120}, "max_age_min": 150}}
 
 def _out_thresholds():
@@ -408,13 +410,15 @@ def score_liveness(canary, lookup, th):
     """Pure scoring core (the D163 re-anchor bundle; pinned by LivenessCanaryAfterRetirementTest
     in this folder, gate-wired). Returns (reds, parts, scores, detail) where
     detail[name] = {live, known, missing, frac}. Alarm law (operator word 2026-11-14): RED iff a
-    surface reads below alarm_floor (the boundary sits BELOW the accepted baseline band) OR a
-    surface misses >= missing_fire sampled ids (the missing_from_jobs removal signature: quiet
-    baseline 0-1, fire >=4). In-band readings stay off the alarm channel and carry an in-band
-    note that names the band as a known gap. alarm_floor 0.60 is STANDING since 2026-12-03
-    (out-canary-thresholds.json, the only home of these constants; data, never code)."""
-    alarm_floor = th.get("alarm_floor", th.get("rider_threshold", 0.70))
+    surface reads below alarm_floor OR a surface misses >= missing_fire sampled ids (the
+    missing_from_jobs removal signature: quiet baseline 0-1, fire >=4). Under known_gap_floor
+    (0.90, the operator's bar for this surface) a reading carries a note that names the gap
+    (operator word 2026-12-29, D-3 b); the old accepted band and the rider_threshold constant
+    gated nothing and left the file the same day. alarm_floor 0.60 stands until the dev fix's
+    wake, then 0.85 (out-canary-thresholds.json, the only home of these constants; data, never code)."""
+    alarm_floor = th.get("alarm_floor", 0.60)
     missing_fire = th.get("missing_fire", 4)
+    known_gap_floor = th.get("known_gap_floor", 0.90)
     reds, parts, scores, detail = [], [], {}, {}
     for name, sampled, total, err in canary:
         if err:
@@ -428,10 +432,9 @@ def score_liveness(canary, lookup, th):
             continue
         missing = len(sampled) - len(known)
         detail[name] = {"live": live, "known": len(known), "missing": missing, "frac": frac}
-        band = th.get("accepted_band") or [0.69, 0.82]
-        in_band = bool(band[0] <= frac <= band[1])
+        under = frac < known_gap_floor
         parts.append(f"{name} {frac:.2f} ({live}/{len(known)}, missing {missing}"
-                     + (f", in the accepted band {band[0]:.2f}-{band[1]:.2f}, a known gap not health (dev list items 21 and 28)" if in_band else "") + ")")
+                     + (f", under {known_gap_floor:.2f}: a known gap not health (dev list items 21 and 28)" if under else "") + ")")
         scores[name] = frac
         if frac < alarm_floor:
             reds.append(f"{name} {frac:.2f} below alarm floor {alarm_floor}")
