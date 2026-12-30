@@ -129,33 +129,30 @@ def c_data_quality():
                 # 2026-12-29 and check 40 pages REDs only, so nobody was told (OUT-AUDIT-SCOPE-1, F-31).
                 issues.append(("red", f"liveness guard artifact stale ({age_h:.0f}h old, >48h)"))
             matched = lg.get("full_time_db_matched") or 0
-            dropped = lg.get("full_time_dropped_db_dead")
-            # Bands on THIS metric's own basis (dropped/matched): healthy live reading
-            # 21.8% (2026-10-08); the recorded pre-fix state recomputes to ~39.2% on this
-            # basis from D111's drop record (the 78%/30.2% figures often cited were other
-            # bases: dead-share-of-drops and dead%-of-artifact). Warn >30% = above any
-            # healthy observation; red >45% = past the computed pre-fix state.
-            try:
-                if matched and dropped is not None:
-                    frac = dropped / matched
-                    if frac > 0.45: issues.append(("red", f"sjd full-time DB-dead drops {frac*100:.0f}% ({dropped}/{matched}, >45%)"))
-                    elif frac > 0.30: issues.append(("warn", f"sjd full-time DB-dead drops {frac*100:.0f}% ({dropped}/{matched}, >30% band)"))
-                    elif age_h <= 48: issues.append(("ok", f"liveness guard armed: fresh {age_h:.1f}h, DB-dead drops {frac*100:.0f}% ({dropped}/{matched})"))
-            except TypeError:
-                issues.append(("warn", "liveness guard metric fields unreadable (type drift)"))
-            ft_dead_rem = lg.get("full_time_db_dead_remaining")
-            if isinstance(ft_dead_rem, (int, float)) and not isinstance(ft_dead_rem, bool) and ft_dead_rem > 0:
-                issues.append(("red", f"sjd full-time DB-dead remaining {int(ft_dead_rem)} (>0)"))
+            # OUT-AUDIT-SCOPE-1 D-1 (a) (operator word 2026-12-29): the site database's active flag
+            # hides no full-time row, so the drop bands and the "DB-dead remaining" RED have nothing
+            # left to count; the guard publishes the two counts instead (rows kept with a trusted
+            # alive read, rows kept unread). The counts are a reading, not a bar: the gap they name
+            # is the canary's line. An absent count is never printed as a zero.
+            kept_alive = lg.get("full_time_db_inactive_kept_alive")
+            kept_unread = lg.get("full_time_db_inactive_kept_unread")
+            read = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (kept_alive, kept_unread))
+            if age_h <= 48:
+                if read:
+                    issues.append(("ok", f"liveness guard armed: fresh {age_h:.1f}h, DB-inactive full-time rows kept "
+                                         f"{int(kept_alive)} with an alive read, {int(kept_unread)} unread (of {matched} matched)"))
+                else:
+                    issues.append(("warn", f"liveness guard fresh {age_h:.1f}h but its two DB-inactive counts are unread (cannot know)"))
             v_status = lg.get("internship_verdicts_status")
             v_age = lg.get("internship_verdicts_age_h")
             if v_status is not None:
                 # Both verdict arms are RED (operator word 2026-12-29, D-7 a): YELLOW has no
                 # reader, and at 24 hours the internship gate is a day from failing open.
                 if v_status != "active":
-                    issues.append(("red", f"internship verdicts fail-open (status={v_status}, age={v_age}h — INF-INTERN-EMPLOYER-VERDICTS-1)"))
+                    issues.append(("red", f"internship verdicts fail-open (status={v_status}, age={v_age}h — INF's verdict refresh, inf-intern-employer-verdicts.yml)"))
                 elif isinstance(v_age, (int, float)) and not isinstance(v_age, bool) and v_age >= 24:
                     rem = max(0.0, 48.0 - float(v_age))
-                    issues.append(("red", f"internship verdicts aging ({float(v_age):.1f}h/48h; {rem:.1f}h to fail-open — INF-INTERN-EMPLOYER-VERDICTS-1)"))
+                    issues.append(("red", f"internship verdicts aging ({float(v_age):.1f}h/48h; {rem:.1f}h to fail-open — INF's verdict refresh, inf-intern-employer-verdicts.yml)"))
         except (TypeError, ValueError):
             issues.append(("warn", "liveness guard artifact has unreadable generated_at"))
     reds = [m for s, m in issues if s == "red"]

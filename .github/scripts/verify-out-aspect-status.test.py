@@ -772,8 +772,8 @@ class TestDataQualityLivenessGuard(unittest.TestCase):
         g = {
             "generated_at": (T0 - datetime.timedelta(hours=1)).isoformat(),
             "full_time_db_matched": 8000,
-            "full_time_dropped_db_dead": 600,
-            "full_time_db_dead_remaining": 0,
+            "full_time_db_inactive_kept_alive": 12,
+            "full_time_db_inactive_kept_unread": 900,
             "internship_verdicts_status": "active",
             "internship_verdicts_age_h": 10.0,
         }
@@ -790,7 +790,7 @@ class TestDataQualityLivenessGuard(unittest.TestCase):
         status, ev, _ = self._run(self._base_guard(internship_verdicts_age_h=30.0))
         self.assertEqual(status, "RED")
         self.assertIn("18.0h to fail-open", ev)
-        self.assertIn("INF-INTERN-EMPLOYER-VERDICTS-1", ev)
+        self.assertIn("inf-intern-employer-verdicts.yml", ev)
 
     def test_stale_internship_verdicts_fail_open_is_red(self):
         status, ev, _ = self._run(self._base_guard(internship_verdicts_status="stale", internship_verdicts_age_h=52.0))
@@ -802,10 +802,21 @@ class TestDataQualityLivenessGuard(unittest.TestCase):
         self.assertEqual(status, "RED")
         self.assertIn("status=missing", ev)
 
-    def test_db_dead_full_time_remaining_is_red(self):
-        status, ev, _ = self._run(self._base_guard(full_time_db_dead_remaining=2, internship_verdicts_age_h=6.0))
-        self.assertEqual(status, "RED")
-        self.assertIn("DB-dead remaining 2", ev)
+    def test_db_inactive_counts_print_and_an_absent_count_never_reads_zero(self):
+        # OUT-AUDIT-SCOPE-1 D-1 (a) (operator word 2026-12-29): the flag hides no row, so the counts
+        # are a reading. A guard that publishes none (built before this landing, or broken) is
+        # never printed as a zero: the line says it cannot know and the status is YELLOW.
+        status, ev, _ = self._run(self._base_guard(full_time_db_inactive_kept_alive=3, full_time_db_inactive_kept_unread=905))
+        self.assertEqual(status, "GREEN")
+        self.assertIn("DB-inactive full-time rows kept 3 with an alive read, 905 unread (of 8000 matched)", ev)
+        old = self._base_guard(full_time_db_inactive_kept_alive=None, full_time_db_inactive_kept_unread=None)
+        old["full_time_dropped_db_dead"] = 600  # the retired keys, as an artifact built before D-1 carries them
+        old["full_time_db_dead_remaining"] = 905
+        status, ev, _ = self._run(old)
+        self.assertEqual(status, "YELLOW")
+        self.assertIn("cannot know", ev)
+        self.assertNotIn("0 with an alive read", ev)
+        self.assertNotIn("DB-dead", ev)
 
     def test_a_stale_guard_artifact_is_red_the_scoreboard_s_arm(self):
         # Planted (OUT-AUDIT-SCOPE-1 F-31): the scoreboard has promised RED past 48h since

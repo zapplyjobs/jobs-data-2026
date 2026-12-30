@@ -79,17 +79,18 @@ jobs:
       - name: LMIA refresh unit tests (INF-NIGHTJOBS-UNPAGED-FAILS-1 — the catalogue guards, each with a planted failure)
         run: python3 .github/scripts/lmia-refresh.test.py
 
-      - name: sjd artifact tests (the level is the tagger's tag and nothing else; the liveness filter)
-        run: |
-          node scripts/produce-sjd-jobs.test.js
-          node scripts/lib/sjd-liveness.test.js
-
       - name: Dependency-resolution check (INF-DEPRESOLUTION-ANALYZER-1 — blocks the silent-missing-module class)
         run: python3 .github/scripts/dep-resolution-check.py
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '20'
+
+      - name: Artifact tests (the level is the tagger's tag, the liveness counts, the definition's domains, the IT category)
+        run: |
+          node scripts/produce-sjd-jobs.test.js
+          node scripts/lib/sjd-liveness.test.js
+          node scripts/produce-app-artifacts.test.js
 
       - name: Test processing submodule (full suite + audit + syntax)
         working-directory: .github/scripts/processing

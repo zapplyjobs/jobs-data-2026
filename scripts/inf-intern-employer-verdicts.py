@@ -48,7 +48,11 @@ UA_BOT = "Mozilla/5.0 (compatible; job-board-bot/1.0)"
 UA_BROWSER = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
 DEFAULT_POOL_KEY = "data/all_jobs.json"
 DEFAULT_OUT_KEY = "data/intern-employer-verdicts.json"
-SJD_TECH_DOMAINS = frozenset({"software", "data_science", "ai", "hardware", "product"})
+# The sjd artifact's technology domains (produce-sjd-jobs.js reads the published definition,
+# RULINGS.md 2026-12-15 SUP). A literal here so this scope matches the producer's exactly; INF's
+# drift check (inf-tech-definition-drift.py) lists it and names the day the definition moves.
+# Until 2026-12-30 it carried product and not IT (OUT-AUDIT-SCOPE-1 D-2, operator word 2026-12-29).
+SJD_TECH_DOMAINS = frozenset({"software", "data_science", "ai", "hardware", "it"})
 SJD_INTERNSHIP_WINDOW_SECS = 120 * 24 * 60 * 60
 
 WD_URL_RE = re.compile(r"^https?://([\w-]+\.wd\d+\.myworkdayjobs\.com)/(.*)$")
@@ -842,6 +846,8 @@ def selftest() -> int:
     assert is_sjd_scoped_internship({**base_row, "posted_at": "not-a-date"}, now_ref) is True  # invalid passes
     assert is_sjd_scoped_internship({**base_row, "tags": {"locations": ["ca"], "domains": ["software"], "employment": "internship"}}, now_ref) is False
     assert is_sjd_scoped_internship({**base_row, "tags": {"locations": ["us"], "domains": ["finance"], "employment": "internship"}}, now_ref) is False
+    assert is_sjd_scoped_internship({**base_row, "tags": {"locations": ["us"], "domains": ["it"], "employment": "internship"}}, now_ref) is True  # IT is a technology domain since 2026-12-30
+    assert is_sjd_scoped_internship({**base_row, "tags": {"locations": ["us"], "domains": ["product"], "employment": "internship"}}, now_ref) is False  # a product-only internship left the artifact
     assert is_sjd_scoped_internship({**base_row, "tags": {"locations": ["us"], "domains": ["software"], "employment": "entry_level"}}, now_ref) is False
 
     print("inf-intern-employer-verdicts: all self-tests passed")
