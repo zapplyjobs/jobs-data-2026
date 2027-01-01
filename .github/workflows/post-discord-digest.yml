@@ -121,7 +121,8 @@ jobs:
             async function main() {
               const r2 = createR2Client({ prefix: 'data/' });
               const body = fs.readFileSync('.github/data/digest-evidence.json', 'utf8');
-              await r2.upload('digest-evidence.json', body, 'application/json');
+              const ok = await r2.uploadRaw('digest-evidence.json', body, 'application/json');
+              if (!ok) throw new Error('uploadRaw returned false');
               console.log('R2 upload OK: digest-evidence.json (' + body.length + ' bytes)');
             }
             main().catch(e => { console.error('R2 upload error: ' + e.message); process.exit(1); });
