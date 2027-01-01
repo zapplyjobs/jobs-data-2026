@@ -91,6 +91,7 @@ jobs:
           node scripts/produce-sjd-jobs.test.js
           node scripts/lib/sjd-liveness.test.js
           node scripts/produce-app-artifacts.test.js
+          node --test scripts/archive-history-annual.test.js scripts/generate-supply-matrix.test.js
 
       - name: Test processing submodule (full suite + audit + syntax)
         working-directory: .github/scripts/processing

@@ -24,13 +24,39 @@ import os
 import sys
 
 
+BOT_UA_PATTERNS = (
+    "personal-job-tracker",
+    "keenable",
+    "claude-agent",
+    "out-deadlink",
+    "go-http-client",
+    "swe-radar",
+    "yartchives",
+    "claudebot",
+    "claude-user",
+    "bytespider",
+    "bingbot",
+    "meta-externalagent",
+    "meta-webindexer",
+    "python-requests",
+    "python-httpx",
+    "headlesschrome",
+)
+
+
+def is_bot_user_agent(user_agent):
+    """Return True if user_agent matches any known bot or custom job-tracker scraper."""
+    ua = (user_agent or "").lower()
+    return any(pat in ua for pat in BOT_UA_PATTERNS)
+
+
 def traffic_class_of(name):
     """B_<stamp>_<class> and <stamp>_<class>: the class is everything after the second field."""
     return name.split("_", 2)[2] if name.startswith("B_") else name.split("_", 1)[1]
 
 
 def read_rows(path):
-    """(id, day, source) of each data row; the row count is checked against the manifest figure first."""
+    """(id, day, source, user_agent) of each data row; the row count is checked against the manifest figure first."""
     with open(path + ".expected") as fh:
         expected = int(fh.read().strip())
     rows = []
@@ -39,7 +65,8 @@ def read_rows(path):
         next(reader, None)  # header
         for row in reader:
             if row:
-                rows.append((row[0], row[5][:10], row[1]))
+                ua = row[4] if len(row) > 4 else ""
+                rows.append((row[0], row[5][:10], row[1], ua))
     if len(rows) != expected:
         print(f"CHECK FAILED: {os.path.basename(path)} holds {len(rows)} rows, its manifest says {expected}", file=sys.stderr)
         sys.exit(2)
@@ -60,11 +87,14 @@ def main():
         cls = traffic_class_of(name)
         part = "baseline" if name.startswith("B_") else "regrowth"
         fresh = 0
-        for row_id, day, source in read_rows(path):
+        for row_id, day, source, user_agent in read_rows(path):
             if row_id in seen:
                 continue
             seen.add(row_id)
-            counts[(day, source, cls)] += 1
+            # Applies when rebuilding ad-hoc human/unknown archives; production
+            # clicks-retention.yml archive classes remain Operator-gated.
+            effective_cls = "stealth_bot" if cls in ("human", "unknown", "") and is_bot_user_agent(user_agent) else cls
+            counts[(day, source, effective_cls)] += 1
             parts[part] += 1
             fresh += 1
         print(f"  {name}: {fresh} rows not archived before it")
