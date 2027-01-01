@@ -36,6 +36,19 @@ jobs:
   backup:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: scratch_pg_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - name: Install PostgreSQL 17 client
         run: |
@@ -56,6 +69,30 @@ jobs:
 
       - name: Archive integrity smoke check
         run: /usr/lib/postgresql/17/bin/pg_restore db.dump --list > /dev/null && echo "ARCHIVE OK"
+
+      - name: Restore smoke test (pg_restore into scratch DB)
+        env:
+          PGPASSWORD: scratch_pg_password
+        run: |
+          PSQL=/usr/lib/postgresql/17/bin/psql
+          PG_RESTORE=/usr/lib/postgresql/17/bin/pg_restore
+          "$PSQL" -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE scratch;"
+          restore_rc=0
+          "$PG_RESTORE" --no-owner --no-privileges -h 127.0.0.1 -U postgres -d scratch db.dump 2> restore.err || restore_rc=$?
+          echo "pg_restore exit code: $restore_rc"
+          tail -n 40 restore.err || true
+          if grep -qiE 'could not read from input file|does not appear to be a valid archive|unexpected end of file|corrupt|zlib|decompression|invalid byte sequence|no space left on device' restore.err; then
+            echo "::error::pg_restore smoke test detected archive/data corruption or disk exhaustion"
+            exit 1
+          fi
+          TABLE_COUNT=$("$PSQL" -h 127.0.0.1 -U postgres -d scratch -At -v ON_ERROR_STOP=1 \
+            -c "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE';")
+          echo "Restored public base tables: $TABLE_COUNT"
+          if [ "${TABLE_COUNT:-0}" -le 0 ]; then
+            echo "::error::pg_restore smoke test restored 0 public tables"
+            exit 1
+          fi
+          rm -f restore.err
 
       - name: Upload to R2 (dated folder)
         run: |

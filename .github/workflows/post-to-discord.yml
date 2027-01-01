@@ -166,19 +166,6 @@ jobs:
                 if (await r2.uploadRaw(file, data, 'application/json')) ok++;
               } catch (e) { console.error('ERR: ' + file + ' - ' + e.message); }
             }
-            const dfDir = path.join(dataDir, 'degree-fields');
-            if (fs.existsSync(dfDir)) {
-              const dated = fs.readdirSync(dfDir).filter(f => f.endsWith('.json')).sort().pop();
-              if (dated) {
-                try {
-                  const data = fs.readFileSync(path.join(dfDir, dated), 'utf8');
-                  // OUT-D170-DEGREE-FIELDS, R2-ONLY (AD5): full rows
-                  // (degreeResult/enricherVersion/enrichedAt + run meta) never
-                  // ride the public Storage leg.
-                  if (await r2.uploadRaw('degree-fields/' + dated, data, 'application/json')) ok++;
-                } catch (e) { console.error('ERR: degree-fields/' + dated + ' - ' + e.message); }
-              }
-            }
             console.log('R2 upload done: ' + ok + ' files');
           }
           main().catch(e => { console.error('R2 fatal: ' + e.message); process.exit(1); });
@@ -191,7 +178,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
 
-      - name: Upload degree fields to R2 + Storage (OUT-D170-DEGREE-FIELDS, dual-write)
+      - name: Upload degree fields public subset to R2 (OUT-D170-DEGREE-FIELDS)
         if: always()
         continue-on-error: true
         run: |
@@ -223,8 +210,6 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
 
       - name: Publish posted_jobs to Supabase directly (Phase 1 R2 elimination)
         if: always()

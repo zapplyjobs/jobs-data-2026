@@ -747,6 +747,28 @@ class LivenessCanaryAfterRetirementTest(unittest.TestCase):
         self.assertFalse(hasattr(voas, "_hc_watch_run"))
         self.assertFalse(hasattr(voas, "_consec_days"))
 
+    def test_missing_postings_deduplicates_without_changing_missing_fire(self):
+        rows = [
+            {"id": "s0", "company": "Acme", "role": "SWE", "applyLink": "https://acme.example/1"},
+            {"id": "s1", "company": "Acme", "role": "SWE", "applyLink": "https://acme.example/1"},
+            {"id": "s2", "company": "Beta", "role": "SRE", "applyLink": "https://beta.example/2", "fingerprint": "fp-beta"},
+            {"id": "s3", "company": "Beta", "role": "SRE", "applyLink": "https://beta.example/2-dup", "fingerprint": "fp-beta"},
+        ] + [{"id": f"s{i}", "company": f"Co{i}", "role": "Eng", "applyLink": f"https://co{i}.example/j"} for i in range(4, 60)]
+        pkeys = {r["id"]: voas._posting_key(r) for r in rows}
+        sampled = [r["id"] for r in rows]
+        # All 4 duplicate-posting ids (s0..s3) missing from lookup -> missing=4 (fires alarm!), missing_postings=2
+        lookup = {f"s{i}": True for i in range(4, 60)}
+        reds, parts, _, detail = voas.score_liveness([("sjd_artifact", sampled, 60, None)], lookup, {"alarm_floor": 0.60, "missing_fire": 4, "known_gap_floor": 0.90}, posting_keys=pkeys)
+        self.assertEqual(detail["sjd_artifact"]["missing"], 4)
+        self.assertEqual(detail["sjd_artifact"]["missing_postings"], 2)
+        self.assertIn("[missing_postings 2]", parts[0])
+        self.assertTrue(any("removal-signature (missing 4 >= fire 4)" in r for r in reds))
+        # Direct 3-arg call backwards compatibility
+        reds3, parts3, _, detail3 = voas.score_liveness([("sjd_artifact", sampled, 60, None)], lookup, {"alarm_floor": 0.60, "missing_fire": 4})
+        self.assertEqual(detail3["sjd_artifact"]["missing_postings"], 4)
+        self.assertIn("[missing_postings 4]", parts3[0])
+        self.assertEqual(len(reds3), 1)
+
 
 class TestDataQualityLivenessGuard(unittest.TestCase):
     """Pillar 1 + Missed-Clock Escalation checks on data/sjd-liveness-guard.json in c_data_quality."""

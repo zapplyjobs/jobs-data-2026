@@ -403,10 +403,24 @@ def _apply_reach_th(th=None):
 def _canary_thresholds():
     return _out_thresholds()
 
-def score_liveness(canary, lookup, th):
+def _posting_key(row):
+    """Canonical posting identity for deduplicating missing sampled IDs: pool fingerprint
+    when present, else normalized (company, title, url), else raw id."""
+    fp = row.get("fingerprint") or row.get("pool_fingerprint")
+    if fp:
+        return ("fp", str(fp))
+    company = (row.get("company") or row.get("company_name") or "").strip().lower()
+    title = (row.get("role") or row.get("title") or "").strip().lower()
+    url = (row.get("applyLink") or row.get("apply_url") or row.get("url") or "").strip()
+    if company or title or url:
+        return ("ctu", company, title, url)
+    return ("id", row.get("id"))
+
+
+def score_liveness(canary, lookup, th, posting_keys=None):
     """Pure scoring core (the D163 re-anchor bundle; pinned by LivenessCanaryAfterRetirementTest
     in this folder, gate-wired). Returns (reds, parts, scores, detail) where
-    detail[name] = {live, known, missing, frac}. Alarm law (operator word 2026-11-14): RED iff a
+    detail[name] = {live, known, missing, missing_postings, frac}. Alarm law (operator word 2026-11-14): RED iff a
     surface reads below alarm_floor OR a surface misses >= missing_fire sampled ids (the
     missing_from_jobs removal signature: quiet baseline 0-1, fire >=4). Under known_gap_floor
     (0.90, the operator's bar for this surface) a reading carries a note that names the gap
@@ -427,11 +441,23 @@ def score_liveness(canary, lookup, th):
         if frac is None or len(known) < 5:
             reds.append(f"{name} insufficient sample (found {len(known)}/{len(sampled)})")
             continue
+        missing_ids = [i for i in sampled if i not in lookup]
         missing = len(sampled) - len(known)
-        detail[name] = {"live": live, "known": len(known), "missing": missing, "frac": frac}
+        if posting_keys:
+            missing_postings = len({posting_keys.get(i, ("id", i)) for i in missing_ids})
+        else:
+            missing_postings = len(set(missing_ids))
+        detail[name] = {
+            "live": live,
+            "known": len(known),
+            "missing": missing,
+            "missing_postings": missing_postings,
+            "frac": frac,
+        }
         under = frac < known_gap_floor
         parts.append(f"{name} {frac:.2f} ({live}/{len(known)}, missing {missing}"
-                     + (f", under {known_gap_floor:.2f}: a known gap not health (dev list items 21 and 28)" if under else "") + ")")
+                     + (f", under {known_gap_floor:.2f}: a known gap not health (dev list items 21 and 28)" if under else "")
+                     + f") [missing_postings {missing_postings}]")
         scores[name] = frac
         if frac < alarm_floor:
             reds.append(f"{name} {frac:.2f} below alarm floor {alarm_floor}")
@@ -462,12 +488,16 @@ def c_liveness_canary():
     # and Spain since 2026-12-12), so both legs read 0/0 and RED from 2026-12-18 06:03Z and
     # could never reset. One leg stays: the sjd artifact's rows active on the site.
     canary = []
+    posting_keys = {}
     TH = _canary_thresholds()
     try:
         art = _r2_json("data/sjd-jobs.json")
         if art is None:
             raise RuntimeError("R2 read failed")
         rows = art.get("jobs", art.get("data", [])) if isinstance(art, dict) else art
+        for r in rows:
+            if isinstance(r, dict) and r.get("id"):
+                posting_keys[r["id"]] = _posting_key(r)
         ids = [r.get("id") for r in rows if isinstance(r, dict) and r.get("id")]
         canary.append(("sjd_artifact", _stride(ids, 60), len(set(ids)), None))
     except Exception as e:
@@ -476,7 +506,7 @@ def c_liveness_canary():
     lookup = _supabase_live(all_ids) if all_ids else {}
     if lookup is None:
         return "YELLOW", "SUPABASE_URL/SERVICE_ROLE_KEY unavailable to verifier step (canary unmeasured)", "supabase-rest"
-    reds, parts, scores, detail = score_liveness(canary, lookup, TH)
+    reds, parts, scores, detail = score_liveness(canary, lookup, TH, posting_keys=posting_keys)
     if "alarm_floor" not in TH:
         # D163: silent-default fallback class - the crypt-filtered JSON is unreadable in this
         # environment (CI without transcrypt unlock). Observable in evidence, never silent.
