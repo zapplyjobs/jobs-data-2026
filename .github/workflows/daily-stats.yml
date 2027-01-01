@@ -1,4 +1,4 @@
-name: Daily GitHub Stats to Discord
+name: Daily GitHub Stats
 
 on:
   schedule:
@@ -97,7 +97,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
 
-      - name: Post daily stats to Discord
+      - name: Collect daily stats
         if: success() && steps.r2fetch.outputs.pipeline_fresh == 'true'
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TEAM_TOKEN }}

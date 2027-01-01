@@ -75,26 +75,6 @@ jobs:
         # artifact shapes - a violation here would silently zero the dead-flip transport.
         python3 .github/scripts/out_dead_link_contract_check.py scan_summary.json
 
-    # OUT-DEADLINK-EXITCODE-ALERTCONV-1 (2026-10-04): findings are informational,
-    # not failure. The scanner exits 0 on findings (scan_summary.json carries the
-    # counts); exit 1 now means only a scan/publish error (the failure() step below).
-    - name: Notify #pipeline-alert on dead links found (scan healthy)
-      if: steps.scan.outcome == 'success'
-      env:
-        DISCORD_TEAM_TOKEN: ${{ secrets.DISCORD_TEAM_TOKEN }}
-        DISCORD_PIPELINE_ALERT_CHANNEL_ID: ${{ secrets.DISCORD_PIPELINE_ALERT_CHANNEL_ID }}
-      run: |
-        DEAD=$(python3 -c "import json;print(json.load(open('scan_summary.json'))['total_dead'])" 2>/dev/null || echo 0)
-        if [ "$DEAD" -gt 0 ]; then
-          BODY=$(jq -n --arg t "Dead-link check: $DEAD dead link(s) found (scan healthy, published to dead-links.json) - run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" '{content: $t}')
-          curl -s -X POST "https://discord.com/api/v10/channels/${DISCORD_PIPELINE_ALERT_CHANNEL_ID}/messages" \
-            -H "Authorization: Bot ${DISCORD_TEAM_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d "$BODY" | jq -r '.id // "post-failed"' > /dev/null
-        else
-          echo "No dead links this pass - no alert"
-        fi
-
     - name: Notify #pipeline-alert on failure or timeout
       if: always()
       env:
