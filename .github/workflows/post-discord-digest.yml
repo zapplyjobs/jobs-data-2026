@@ -106,6 +106,30 @@ jobs:
           # shellcheck disable=SC2086
           node .github/scripts/processing/lib/discord-digest.js $ARGS
 
+      - name: Upload digest link evidence to R2
+        if: success() && steps.r2fetch.outputs.pipeline_fresh == 'true' && inputs.dry_run != true
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+        run: |
+          if [ -f .github/data/digest-evidence.json ]; then
+            node -e "
+            const { createR2Client } = require('./.github/scripts/processing/lib/storage/r2-client');
+            const fs = require('fs');
+            async function main() {
+              const r2 = createR2Client({ prefix: 'data/' });
+              const body = fs.readFileSync('.github/data/digest-evidence.json', 'utf8');
+              await r2.upload('digest-evidence.json', body, 'application/json');
+              console.log('R2 upload OK: digest-evidence.json (' + body.length + ' bytes)');
+            }
+            main().catch(e => { console.error('R2 upload error: ' + e.message); process.exit(1); });
+            "
+          else
+            echo "no digest-evidence.json written (nothing posted or dry run)"
+          fi
+
       - name: Digest summary
         if: always()
         run: |

@@ -52,12 +52,16 @@ _WD_GLOBAL_NEXT, _WD_TENANT_NEXT = 0.0, {}
 WINDOW_H = 24               # the pool keeps one day of readings (operator word 2026-12-25)
 DISCORD_NEW_PER_RUN = 60    # newest unread Discord links an hour, so a heavy day clears inside the window
 DISCORD_SCAN = 600          # newest distinct embed URLs looked at to find them (no request is made)
+DIGEST_NEW_PER_RUN = 30     # newest unread daily-digest links an hour
+DIGEST_SCAN = 300
 BOARD_SAMPLE = 10           # links a board
 BOARDS_AN_HOUR = 3
 EVIDENCE_MAX_AGE_MIN = 120  # the Discord mirror is rewritten after every posting run
+DIGEST_MAX_AGE_MIN = 28 * 60  # daily digest runs at 13:00 UTC (28h freshness buffer)
 ARTIFACT_VERSION = 2
 ARTIFACT_KEY = "data/out-apply-reach.json"
 EVIDENCE_KEY = "data/embed-evidence.json"
+DIGEST_EVIDENCE_KEY = "data/digest-evidence.json"
 HEALTH_KEY = "data/out-health-check.json"
 
 FAMILY = [("ashbyhq.com", "ashby"), ("greenhouse.io", "greenhouse"),
@@ -374,6 +378,23 @@ def discord_sample(evidence, max_tries=DISCORD_SCAN):
     return out
 
 
+def digest_sample(evidence, max_tries=DIGEST_SCAN):
+    """Distinct Apply URLs emitted by the daily Discord digest."""
+    rows = evidence.get("evidence") if isinstance(evidence, dict) else evidence
+    rows = [r for r in (rows or []) if isinstance(r, dict)]
+    out, seen = [], set()
+    for r in rows:
+        url = (r.get("url") or "").strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        out.append({"url": url, "title": (r.get("title") or "")[:80], "company": (r.get("company") or "")[:60],
+                    "channel": r.get("channel"), "posted_at": r.get("posted_at")})
+        if len(out) >= max_tries:
+            break
+    return out
+
+
 def iso_dt(text):
     try:
         t = datetime.datetime.fromisoformat(str(text).replace("Z", "+00:00"))
@@ -441,7 +462,7 @@ def measure(links, surface, now):
         verdict, evidence = classify(url)
         r = {"surface": surface, "url": url, "family": family_of(url), "verdict": verdict,
              "evidence": evidence, "read_at": now.isoformat()}
-        r.update({k: l[k] for k in ("title", "message_id", "posted_at", "board", "company", "role") if l.get(k) is not None})
+        r.update({k: l[k] for k in ("title", "message_id", "posted_at", "board", "company", "role", "channel") if l.get(k) is not None})
         results.append(r)
         time.sleep(0.2)
     return results
@@ -486,8 +507,9 @@ def build_artifact(s3, bucket, now):
     the caller decides whether the artifact is written."""
     pool = load_pool(r3(s3, bucket, ARTIFACT_KEY), now)
     have = {reading_key(r) for r in pool}
-    fresh, notes = [], {"discord": None, "boards": None}
+    fresh, notes = [], {"discord": None, "boards": None, "digest": None}
     mirror_age = None
+    digest_age = None
 
     evidence = r3(s3, bucket, EVIDENCE_KEY)
     if not isinstance(evidence, dict):
@@ -501,6 +523,17 @@ def build_artifact(s3, bucket, now):
         fresh += measure(todo[:DISCORD_NEW_PER_RUN], "discord", now)
         if mirror_age is not None and mirror_age > EVIDENCE_MAX_AGE_MIN:
             notes["discord"] = f"the Discord mirror is {mirror_age:.0f} minutes old"
+
+    digest_ev = r3(s3, bucket, DIGEST_EVIDENCE_KEY)
+    if not isinstance(digest_ev, dict):
+        notes["digest"] = f"{DIGEST_EVIDENCE_KEY} unreadable"
+    else:
+        digest_age = iso_age_min(digest_ev.get("generated_at"), now)
+        digest_todo = [l for l in digest_sample(digest_ev)
+                       if ("digest", strip_tracking(l["url"])) not in have]
+        fresh += measure(digest_todo[:DIGEST_NEW_PER_RUN], "digest", now)
+        if digest_age is not None and digest_age > DIGEST_MAX_AGE_MIN:
+            notes["digest"] = f"the digest evidence is {digest_age:.0f} minutes old"
 
     cache = {}
 
@@ -521,7 +554,7 @@ def build_artifact(s3, bucket, now):
 
     pool += fresh
     surfaces = {}
-    for surface in ("discord", "boards"):
+    for surface in ("discord", "boards", "digest"):
         rows = [r for r in pool if r.get("surface") == surface]
         s = summarize(rows)
         times = sorted(t.isoformat() for t in (iso_dt(r.get("read_at")) for r in rows) if t)
@@ -532,8 +565,10 @@ def build_artifact(s3, bucket, now):
         if surface == "boards":
             s["boards_read"] = sorted({r.get("board") for r in rows if r.get("board") and r.get("url")})
             s["boards_unreadable"] = sorted({r.get("board") for r in rows if not r.get("url") and r.get("board")})
-        elif mirror_age is not None:
+        elif surface == "discord" and mirror_age is not None:
             s["mirror_age_min"] = round(mirror_age)
+        elif surface == "digest" and digest_age is not None:
+            s["evidence_age_min"] = round(digest_age)
         surfaces[surface] = s
     return {"version": ARTIFACT_VERSION, "generated_at": now.isoformat(), "window_h": WINDOW_H,
             "surfaces": surfaces, "samples": pool}
@@ -701,6 +736,9 @@ def self_test():
         {"messageId": "1", "timestamp": "2026-12-27T11:30:00Z", "embed": {"url": "https://a.example/1", "title": "A"}},
         {"messageId": "2", "timestamp": "2026-12-27T11:40:00Z", "embed": {"url": "https://b.example/2", "title": "B"}},
         {"messageId": "9", "timestamp": "2026-12-26T11:00:00Z", "embed": {"url": "https://old.example/9", "title": "posted before the window"}}]}),
+        DIGEST_EVIDENCE_KEY: enc({"generated_at": now.isoformat(), "evidence": [
+        {"url": "https://digest.example/1", "title": "Digest Role", "company": "Acme", "channel": "swe-jobs", "posted_at": "2026-12-27T11:00:00Z"},
+        {"url": "https://digest.example/1", "title": "Dup", "company": "Acme", "channel": "ai-jobs"}]}),
         HEALTH_KEY: enc({"repos": [{"repo": "B"}]})})
     orig_fetch = fetch
     fetch_calls = []
@@ -713,9 +751,9 @@ def self_test():
     globals()["fetch"] = fake_fetch
     try:
         art1 = build_artifact(s3, "b", now)
-        ok("a first run reads the window's new Discord links and the board's, each once",
-           sorted(r["url"] for r in art1["samples"]) == ["https://a.example/1", "https://b.example/2", "https://board.example/1"]
-           and art1["surfaces"]["discord"]["measured"] == 2 and art1["surfaces"]["boards"]["boards_read"] == ["B"])
+        ok("a first run reads the window's new Discord, digest, and board links, each once",
+           sorted(r["url"] for r in art1["samples"]) == ["https://a.example/1", "https://b.example/2", "https://board.example/1", "https://digest.example/1"]
+           and art1["surfaces"]["discord"]["measured"] == 2 and art1["surfaces"]["digest"]["measured"] == 1 and art1["surfaces"]["boards"]["boards_read"] == ["B"])
         ok("a link posted before the window is not read", "https://old.example/9" not in [r["url"] for r in art1["samples"]])
         s3.objects[ARTIFACT_KEY] = enc(art1)
         later = now + datetime.timedelta(hours=1)
@@ -723,8 +761,8 @@ def self_test():
             {"messageId": "3", "timestamp": "2026-12-27T12:10:00Z", "embed": {"url": "https://c.example/3", "title": "C"}}]})
         art2 = build_artifact(s3, "b", later)
         ok("a second run carries the day's readings and reads only what is new",
-           sorted(r["url"] for r in art2["samples"]) == ["https://a.example/1", "https://b.example/2", "https://board.example/1", "https://c.example/3"]
-           and len(fetch_calls) == 6)
+           sorted(r["url"] for r in art2["samples"]) == ["https://a.example/1", "https://b.example/2", "https://board.example/1", "https://c.example/3", "https://digest.example/1"]
+           and len(fetch_calls) == 7)
         s3.objects[ARTIFACT_KEY] = enc(art2)
         art3 = build_artifact(s3, "b", now + datetime.timedelta(hours=25))
         ok("a reading leaves the pool with its day", [r["url"] for r in art3["samples"] if r["url"] == "https://a.example/1"] == [] and art3["window_h"] == 24)
