@@ -768,6 +768,18 @@ class LivenessCanaryAfterRetirementTest(unittest.TestCase):
         self.assertEqual(detail3["sjd_artifact"]["missing_postings"], 4)
         self.assertIn("[missing_postings 4]", parts3[0])
         self.assertEqual(len(reds3), 1)
+        # Missing or '#' applyLink must fall back to id rather than collapsing distinct postings
+        no_link_rows = [
+            {"id": "n0", "company": "Acme", "role": "SWE", "applyLink": "#"},
+            {"id": "n1", "company": "Acme", "role": "SWE", "applyLink": ""},
+        ] + [{"id": f"n{i}", "company": f"Co{i}", "role": "Eng", "applyLink": f"https://co{i}.example/j"} for i in range(2, 60)]
+        nl_pkeys = {r["id"]: voas._posting_key(r) for r in no_link_rows}
+        nl_lookup = {f"n{i}": True for i in range(2, 60)}
+        _, _, _, nl_detail = voas.score_liveness(
+            [("sjd_artifact", [r["id"] for r in no_link_rows], 60, None)],
+            nl_lookup, {"alarm_floor": 0.60, "missing_fire": 4}, posting_keys=nl_pkeys)
+        self.assertEqual(nl_detail["sjd_artifact"]["missing"], 2)
+        self.assertEqual(nl_detail["sjd_artifact"]["missing_postings"], 2)
 
 
 class TestDataQualityLivenessGuard(unittest.TestCase):

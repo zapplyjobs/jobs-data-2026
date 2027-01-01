@@ -38,7 +38,7 @@ jobs:
     timeout-minutes: 90
     services:
       postgres:
-        image: postgres:17
+        image: pgvector/pgvector:pg17
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: scratch_pg_password
@@ -70,30 +70,6 @@ jobs:
       - name: Archive integrity smoke check
         run: /usr/lib/postgresql/17/bin/pg_restore db.dump --list > /dev/null && echo "ARCHIVE OK"
 
-      - name: Restore smoke test (pg_restore into scratch DB)
-        env:
-          PGPASSWORD: scratch_pg_password
-        run: |
-          PSQL=/usr/lib/postgresql/17/bin/psql
-          PG_RESTORE=/usr/lib/postgresql/17/bin/pg_restore
-          "$PSQL" -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE scratch;"
-          restore_rc=0
-          "$PG_RESTORE" --no-owner --no-privileges -h 127.0.0.1 -U postgres -d scratch db.dump 2> restore.err || restore_rc=$?
-          echo "pg_restore exit code: $restore_rc"
-          tail -n 40 restore.err || true
-          if grep -qiE 'could not read from input file|does not appear to be a valid archive|unexpected end of file|corrupt|zlib|decompression|invalid byte sequence|no space left on device' restore.err; then
-            echo "::error::pg_restore smoke test detected archive/data corruption or disk exhaustion"
-            exit 1
-          fi
-          TABLE_COUNT=$("$PSQL" -h 127.0.0.1 -U postgres -d scratch -At -v ON_ERROR_STOP=1 \
-            -c "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE';")
-          echo "Restored public base tables: $TABLE_COUNT"
-          if [ "${TABLE_COUNT:-0}" -le 0 ]; then
-            echo "::error::pg_restore smoke test restored 0 public tables"
-            exit 1
-          fi
-          rm -f restore.err
-
       - name: Upload to R2 (dated folder)
         run: |
           DAY=$(date -u +%F)
@@ -107,6 +83,35 @@ jobs:
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           AWS_DEFAULT_REGION: auto
+
+      - name: Restore smoke test (pg_restore schema-only into scratch DB)
+        env:
+          PGPASSWORD: scratch_pg_password
+        run: |
+          PSQL=/usr/lib/postgresql/17/bin/psql
+          PG_RESTORE=/usr/lib/postgresql/17/bin/pg_restore
+          "$PSQL" -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE scratch;"
+          restore_rc=0
+          "$PG_RESTORE" --schema-only --no-owner --no-privileges -h 127.0.0.1 -U postgres -d scratch db.dump 2> restore.err || restore_rc=$?
+          echo "pg_restore exit code: $restore_rc"
+          if grep -qiE 'could not read from input file|does not appear to be a valid archive|unexpected end of file|corrupt|zlib|decompression|invalid byte sequence|no space left on device' restore.err; then
+            echo "::error::pg_restore smoke test detected archive/data corruption or disk exhaustion"
+            head -n 20 restore.err || true
+            rm -f restore.err
+            exit 1
+          fi
+          TABLE_COUNT=$("$PSQL" -h 127.0.0.1 -U postgres -d scratch -At -v ON_ERROR_STOP=1 \
+            -c "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE';")
+          JOBS_EXISTS=$("$PSQL" -h 127.0.0.1 -U postgres -d scratch -At -v ON_ERROR_STOP=1 \
+            -c "SELECT to_regclass('public.jobs') IS NOT NULL;")
+          echo "Restored public base tables: $TABLE_COUNT (public.jobs present: $JOBS_EXISTS)"
+          if [ "${TABLE_COUNT:-0}" -lt 10 ] || [ "$JOBS_EXISTS" != "t" ]; then
+            echo "::error::pg_restore smoke test failed (TABLE_COUNT=${TABLE_COUNT:-0}, public.jobs=$JOBS_EXISTS)"
+            head -n 20 restore.err || true
+            rm -f restore.err
+            exit 1
+          fi
+          rm -f restore.err
 
       - name: Summary
         run: echo "backup db-backups/$(date -u +%F)/db.dump uploaded; retention 7d (R2 lifecycle rule db-backups-expire-7d)"

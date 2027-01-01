@@ -405,16 +405,17 @@ def _canary_thresholds():
 
 def _posting_key(row):
     """Canonical posting identity for deduplicating missing sampled IDs: pool fingerprint
-    when present, else normalized (company, title, url), else raw id."""
+    when present, else normalized (company, title, url) when a real apply link exists,
+    else raw id so unrelated jobs without links never collapse."""
     fp = row.get("fingerprint") or row.get("pool_fingerprint")
     if fp:
         return ("fp", str(fp))
+    url = (row.get("applyLink") or row.get("apply_url") or row.get("url") or "").strip()
+    if not url or url == "#":
+        return ("id", row.get("id"))
     company = (row.get("company") or row.get("company_name") or "").strip().lower()
     title = (row.get("role") or row.get("title") or "").strip().lower()
-    url = (row.get("applyLink") or row.get("apply_url") or row.get("url") or "").strip()
-    if company or title or url:
-        return ("ctu", company, title, url)
-    return ("id", row.get("id"))
+    return ("ctu", company, title, url)
 
 
 def score_liveness(canary, lookup, th, posting_keys=None):
