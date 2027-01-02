@@ -233,14 +233,278 @@ def _repo_tree(repo):
                              if e.get("type") == "blob"} if isinstance(t, dict) else None)
     return _TREE_MEMO[repo]
 
+CANONICAL_LICENSE_SHA256 = "111a4662ff4570b79c3a5322b2ae99b03ac87d0537d58de2447689c8fe553a89"
+CANONICAL_DATA_REUSE_SHA256 = "276f87531e0aa3ecfc1137220cd6aaa873a83120fc010da25f4e2878e56c90d4"
+FORBIDDEN_LICENSE_TOKENS = (
+    "including for commercial",
+    "CC BY",
+    "CC0",
+    "MIT License",
+    "hello@zapply.com",
+    "We say yes more often than not",
+)
+_EXTRA_DOC_EXTS = (".md", ".txt", ".html", ".htm")
+_DATA_REUSE_HEADING_RE = re.compile(r"^## Data & Reuse[ \t]*$", re.M)
+_DATA_REUSE_END_RE = re.compile(r"\n(?:---[ \t]*(?:\n|$)|## )")
+
+_SELFTEST_CANONICAL_LICENSE = (
+    "Zapply Job Board Repository - All Rights Reserved (Personal Use Only)\n"
+    "\n"
+    "Copyright (c) 2025-2027 Zapply LLC (\"Zapply\"). All rights reserved.\n"
+    "Effective Date: 2027-01-01\n"
+    "\n"
+    "1. Scope of Rights & What Zapply Claims\n"
+    "This notice governs all original content authored or curated by Zapply in\n"
+    "this repository published on or after the Effective Date, including original\n"
+    "documentation, README prose, visual presentation, taxonomy, guide text,\n"
+    "original commentary, and any protectable original selection, coordination,\n"
+    "or arrangement (collectively, the \"Zapply Content\").\n"
+    "\n"
+    "Zapply makes no claim of ownership over:\n"
+    "- underlying factual information about job openings (employer name, role\n"
+    "  title, location, posted date, or outbound application URL); or\n"
+    "- third-party employer job descriptions, trademarks, or logos, all of which\n"
+    "  belong to their respective owners.\n"
+    "\n"
+    "2. No License Granted (No Commercial Use; No Competing Reuse)\n"
+    "Except for the limited permissions in Sections 3 and 4, NO license or right\n"
+    "is granted - expressly, by implication, or otherwise - to copy, reproduce,\n"
+    "republish, mirror, syndicate, redistribute, modify, sell, create derivative\n"
+    "works from, or use any Zapply Content for:\n"
+    "- any commercial purpose (including paid products, subscriptions, lead\n"
+    "  generation, SaaS platforms, ad-supported sites, recruiting services, or\n"
+    "  data resale); or\n"
+    "- any competing, mirrored, or third-party job board, aggregator, feed, or\n"
+    "  dataset, whether commercial or non-commercial.\n"
+    "\n"
+    "This repository is NOT open source and is NOT licensed under MIT, Creative\n"
+    "Commons, PolyForm, or any similar license.\n"
+    "\n"
+    "3. Personal Job-Search Use\n"
+    "You may view this repository and use the links provided strictly for your\n"
+    "own personal, non-commercial job search.\n"
+    "\n"
+    "4. GitHub Platform Rights\n"
+    "Solely as required by GitHub's Terms of Service for publicly hosted\n"
+    "repositories (Sections D.4 and D.5), GitHub and GitHub users receive only\n"
+    "the limited on-platform rights to view, host, and fork this repository\n"
+    "within GitHub's functionality. Zapply grants no separate AI-training,\n"
+    "commercial, or off-GitHub mirroring or redistribution rights to any third\n"
+    "party.\n"
+    "\n"
+    "5. Trademarks\n"
+    "\"Zapply,\" the Zapply logo, and related branding are trademarks of Zapply\n"
+    "LLC. Factual attribution when linking to this repository is permitted; using\n"
+    "Zapply's name, logo, or branding to suggest affiliation, sponsorship, or\n"
+    "endorsement requires prior written permission.\n"
+    "\n"
+    "6. Estimates, Third-Party Links & Disclaimers\n"
+    "Automated or estimated enrichment fields (such as level, domain, work mode,\n"
+    "visa sponsorship, or skill tags) and outbound links are provided \"AS IS,\"\n"
+    "WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. Always verify job details\n"
+    "on the employer's official posting.\n"
+    "\n"
+    "7. Inquiries, Corrections & Takedowns\n"
+    "- Written permission inquiries (no license is implied): support@zapply.jobs\n"
+    "  (or open a GitHub issue in this repository).\n"
+    "- Employer listing corrections, trademark notices, or copyright/DMCA\n"
+    "  notices: admin@zapply.jobs (per organization SECURITY.md).\n"
+    "\n"
+    "8. Reservation of Rights\n"
+    "Zapply reserves all rights not expressly granted here and may modify these\n"
+    "terms or restrict future repository access at any time.\n"
+    "\n"
+    "------------------------------------------------------------------------\n"
+    "HISTORICAL NOTICE (NON-OPERATIVE - SUPERSEDED GOING FORWARD)\n"
+    "This Effective Date update applies prospectively only and does not revoke\n"
+    "any irrevocable rights already granted for copies lawfully obtained from\n"
+    "earlier git commits:\n"
+    "- Commits before 2026-10-06 (seven flagship boards; prior baseline commit\n"
+    "  pinned in git history) carried CC BY-NC-SA 4.0.\n"
+    "- Commits from 2026-10-06 through 2027-01-01 carried a superseded README\n"
+    "  \"Data & Reuse\" notice (preserved in git history).\n"
+    "- Prior notices referencing the retired zapply.com domain are inactive;\n"
+    "  inquiries regarding copies from prior commits go to support@zapply.jobs.\n"
+    "------------------------------------------------------------------------\n"
+)
+
+_SELFTEST_CANONICAL_DATA_REUSE = (
+    "## Data & Reuse\n"
+    "\n"
+    "**All rights reserved - personal job-search use only.** See [`LICENSE`](./LICENSE) for full terms (effective `2027-01-01`).\n"
+    "\n"
+    "- **Allowed:** Viewing this board and applying through the linked postings for your own personal, non-commercial job search (plus GitHub's standard on-platform viewing/forking under GitHub ToS §§D.4-D.5).\n"
+    "- **Not licensed:** Commercial reuse, republishing, mirroring, or syndicating Zapply's original text or curated board content into any other job board, aggregator, feed, or product (commercial or free) is not authorized.\n"
+    "- **Third-party listings & facts:** Underlying job facts belong to no one exclusively; employer job titles, descriptions, logos, and trademarks belong to their respective owners. Always confirm details on the employer's official page.\n"
+    "- **Estimated fields:** Automated tags (level, visa, skills, work mode) are provided **as-is** without warranty.\n"
+    "- **Trademarks & contact:** Factual attribution when linking is fine; do not use Zapply's logo or imply endorsement without written permission. Prior git commits carried superseded terms (preserved in git history). Inquiries: open an issue or email `support@zapply.jobs`."
+)
+
+
+def _extra_doc_paths(tree_files):
+    """Return sorted repo-relative paths of .md/.txt/.html/.htm docs excluding README.md, LICENSE, and llms.txt."""
+    out = []
+    for p in sorted(tree_files):
+        base = p.rsplit("/", 1)[-1]
+        if p in ("README.md", "LICENSE") or base.lower() == "llms.txt":
+            continue
+        if base.lower().endswith(_EXTRA_DOC_EXTS):
+            out.append(p)
+    return out
+
+
+def _decode_gh_content(d):
+    """Decode GitHub Contents API base64 payload to exact bytes (preserving trailing newlines)."""
+    if not isinstance(d, dict) or "content" not in d:
+        return None
+    raw_b64 = d.get("content")
+    if raw_b64 is None:
+        return None
+    if raw_b64 == "" and (d.get("size") or 0) > 0:
+        return None
+    try:
+        return base64.b64decode(raw_b64)
+    except Exception:
+        return None
+
+
+def _find_forbidden_tokens(text):
+    lower = text.lower()
+    return [tok for tok in FORBIDDEN_LICENSE_TOKENS if tok.lower() in lower]
+
+
+def check_license_compliance(repo, readme_body, tree_files, license_bytes, extra_docs=None):
+    """DEC-2027-01-01-LEGAL-BOARD-LICENSE two-layer fail-closed enforcement:
+    Layer 1: exact SHA-256 pins on LICENSE (LF-normalized) and the README '## Data & Reuse'
+      section (exact heading to next '---' / '## ' / EOF, LF-normalized .strip(), appearing once).
+    Layer 2: forbidden-token scan OUTSIDE pinned blocks (README remainder + extra .md/.txt/.html/.htm
+      docs, NEVER scanning LICENSE) plus fail on any llms.txt anywhere in the repo tree.
+    Returns list of failure strings (empty list = PASS)."""
+    fails = []
+    if tree_files is None:
+        fails.append("repo tree unreadable (license compliance unmeasured)")
+        tree_set = set()
+    else:
+        tree_set = set(tree_files)
+
+    # Layer 1a: LICENSE exact SHA-256 pin (fail-closed)
+    if "LICENSE" not in tree_set or license_bytes is None:
+        fails.append("LICENSE missing/unreadable")
+    else:
+        raw_lic = license_bytes.encode("utf-8") if isinstance(license_bytes, str) else license_bytes
+        lic_sha = hashlib.sha256(raw_lic.replace(b"\r\n", b"\n")).hexdigest()
+        if lic_sha != CANONICAL_LICENSE_SHA256:
+            fails.append(f"LICENSE SHA-256 drift (got {lic_sha[:12]}, expected {CANONICAL_LICENSE_SHA256[:12]})")
+
+    # Layer 1b: README '## Data & Reuse' exact SHA-256 pin (fail-closed)
+    norm = (readme_body or "").replace("\r\n", "\n")
+    matches = list(_DATA_REUSE_HEADING_RE.finditer(norm))
+    pinned_span = None
+    if len(matches) == 0:
+        fails.append("## Data & Reuse section missing")
+    elif len(matches) > 1:
+        fails.append(f"## Data & Reuse section appears {len(matches)} times (expected 1)")
+    else:
+        m = matches[0]
+        end_m = _DATA_REUSE_END_RE.search(norm, m.end())
+        end = end_m.start() if end_m else len(norm)
+        pinned_span = (m.start(), end)
+        block = norm[m.start():end].strip()
+        dr_sha = hashlib.sha256(block.encode("utf-8")).hexdigest()
+        if dr_sha != CANONICAL_DATA_REUSE_SHA256:
+            fails.append(f"## Data & Reuse SHA-256 drift (got {dr_sha[:12]}, expected {CANONICAL_DATA_REUSE_SHA256[:12]})")
+
+    # Layer 2a: no llms.txt anywhere in repo tree
+    llms_paths = sorted(p for p in tree_set if p.rsplit("/", 1)[-1].lower() == "llms.txt")
+    if llms_paths:
+        fails.append(f"unexpected llms.txt present ({', '.join(llms_paths[:4])})")
+
+    # Layer 2b: forbidden-token scan on README outside the pinned '## Data & Reuse' span
+    remainder = (norm[:pinned_span[0]] + "\n" + norm[pinned_span[1]:]) if pinned_span is not None else norm
+    readme_hits = _find_forbidden_tokens(remainder)
+    if readme_hits:
+        fails.append(f"forbidden license token(s) in README outside Data & Reuse: {', '.join(readme_hits)}")
+
+    # Layer 2c: forbidden-token scan on extra docs (.md/.txt/.html/.htm), NEVER LICENSE or README.md
+    doc_paths = set(_extra_doc_paths(tree_set))
+    if isinstance(extra_docs, dict):
+        for p in extra_docs:
+            base = p.rsplit("/", 1)[-1]
+            if p not in ("LICENSE", "README.md") and base.lower() != "llms.txt":
+                doc_paths.add(p)
+    for p in sorted(doc_paths):
+        if not isinstance(extra_docs, dict) or p not in extra_docs or extra_docs[p] is None:
+            fails.append(f"extra doc unreadable: {p}")
+            continue
+        val = extra_docs[p]
+        text = val.decode("utf-8", "replace") if isinstance(val, bytes) else val
+        hits = _find_forbidden_tokens(text)
+        if hits:
+            fails.append(f"forbidden license token(s) in {p}: {', '.join(hits)}")
+
+    return fails
+
+
+def run_self_test():
+    """Offline planted-drift self-test proving Layer 1, Layer 2, and canonical LICENSE positive control."""
+    lic_bytes = _SELFTEST_CANONICAL_LICENSE.encode("utf-8")
+    assert "MIT" in _SELFTEST_CANONICAL_LICENSE and "CC BY-NC-SA 4.0" in _SELFTEST_CANONICAL_LICENSE
+    assert hashlib.sha256(lic_bytes).hexdigest() == CANONICAL_LICENSE_SHA256
+    assert hashlib.sha256(_SELFTEST_CANONICAL_DATA_REUSE.strip().encode("utf-8")).hexdigest() == CANONICAL_DATA_REUSE_SHA256
+
+    base_readme = "# Sample Board\n\nUpdated every 10 minutes.\n\n---\n\n" + _SELFTEST_CANONICAL_DATA_REUSE + "\n"
+    base_tree = {"README.md", "LICENSE", "images/covers/cover.png", "CONTRIBUTING.md"}
+    base_extra = {"CONTRIBUTING.md": "Open an issue or email support@zapply.jobs.\n"}
+
+    # Positive control: canonical LICENSE (containing 'MIT' and 'CC BY-NC-SA 4.0') + canonical Data & Reuse PASS
+    res = check_license_compliance("sample", base_readme, base_tree, lic_bytes, extra_docs=base_extra)
+    assert res == [], f"positive control failed: {res}"
+
+    # Positive control: CRLF normalization + section bounded by '---' or '## '
+    crlf_readme = (base_readme + "\n---\n\n## More Info\nPlain text.\n").replace("\n", "\r\n")
+    res = check_license_compliance("sample", crlf_readme, base_tree, lic_bytes.replace(b"\n", b"\r\n"), extra_docs=base_extra)
+    assert res == [], f"CRLF positive control failed: {res}"
+
+    # Layer 1 planted drift: 1-byte LICENSE mutation
+    res = check_license_compliance("sample", base_readme, base_tree, lic_bytes[:-1], extra_docs=base_extra)
+    assert any("LICENSE SHA-256 drift" in m for m in res), f"1-byte LICENSE drift missed: {res}"
+
+    # Layer 1 planted drift: missing LICENSE
+    res = check_license_compliance("sample", base_readme, base_tree - {"LICENSE"}, None, extra_docs=base_extra)
+    assert any("LICENSE missing/unreadable" in m for m in res), f"missing LICENSE missed: {res}"
+
+    # Layer 1 planted drift: 1-byte Data & Reuse mutation
+    drifted_readme = base_readme.replace("support@zapply.jobs", "support@zapply.jobz")
+    res = check_license_compliance("sample", drifted_readme, base_tree, lic_bytes, extra_docs=base_extra)
+    assert any("## Data & Reuse SHA-256 drift" in m for m in res), f"1-byte Data & Reuse drift missed: {res}"
+
+    # Layer 2 planted drift: forbidden token outside pinned blocks in README
+    poisoned_readme = "# Board\n\nFree to use, including for commercial purposes!\n\n" + _SELFTEST_CANONICAL_DATA_REUSE + "\n"
+    res = check_license_compliance("sample", poisoned_readme, base_tree, lic_bytes, extra_docs=base_extra)
+    assert any("including for commercial" in m for m in res), f"forbidden README token missed: {res}"
+
+    # Layer 2 planted drift: unexpected llms.txt
+    res = check_license_compliance("sample", base_readme, base_tree | {"llms.txt"}, lic_bytes, extra_docs=base_extra)
+    assert any("unexpected llms.txt present" in m for m in res), f"llms.txt missed: {res}"
+
+    # Layer 2 planted drift: forbidden token in extra doc + fail-closed unreadable extra doc
+    res = check_license_compliance("sample", base_readme, base_tree, lic_bytes, extra_docs={"CONTRIBUTING.md": "Released under MIT License."})
+    assert any("MIT License" in m and "CONTRIBUTING.md" in m for m in res), f"extra doc token missed: {res}"
+    res = check_license_compliance("sample", base_readme, base_tree, lic_bytes, extra_docs={"CONTRIBUTING.md": None})
+    assert any("extra doc unreadable: CONTRIBUTING.md" in m for m in res), f"unreadable extra doc missed: {res}"
+
+    print("verify-out-aspect-status --self-test: PASS (9/9 Layer 1 SHA-256 pin, Layer 2 forbidden-token/llms.txt/extra-doc & canonical LICENSE positive-control assertions)")
+
+
 def _truth_one(repo, is_pipeline, pipeline_names):
     fails, warns = [], []
     d = gh_json(["api", f"repos/{ORG}/{repo}/contents/README.md"])
-    if not isinstance(d, dict):
+    raw_readme = _decode_gh_content(d)
+    if raw_readme is None:
         return ["README unreadable"], []
-    body = base64.b64decode(d.get("content", "")).decode("utf-8", "replace")
-    files = _repo_tree(repo)
-    files = set(files) if isinstance(files, dict) else set()
+    body = raw_readme.decode("utf-8", "replace")
+    tree_map = _repo_tree(repo)
+    files = set(tree_map) if isinstance(tree_map, dict) else set()
     srcs = re.findall(r'<img[^>]*?src="([^"]+)"', body) + re.findall(r'!\[[^\]]*\]\(([^)]+\.png)\)', body)
     broken = sorted({s for s in srcs if not s.startswith("http") and s not in files})
     if broken:
@@ -255,6 +519,19 @@ def _truth_one(repo, is_pipeline, pipeline_names):
         missing = [b for b in pipeline_names if b != repo and b not in targets]
         if missing:
             fails.append(f"cross-promo missing: {', '.join(missing[:4])}")
+    if isinstance(tree_map, dict):
+        lic_bytes = None
+        if "LICENSE" in files:
+            lic_d = gh_json(["api", f"repos/{ORG}/{repo}/contents/LICENSE"])
+            lic_bytes = _decode_gh_content(lic_d)
+        extra_docs = {}
+        for p in _extra_doc_paths(files):
+            ed = gh_json(["api", f"repos/{ORG}/{repo}/contents/{urllib.parse.quote(p, safe='/')}"])
+            raw_doc = _decode_gh_content(ed)
+            extra_docs[p] = raw_doc.decode("utf-8", "replace") if raw_doc is not None else None
+        fails += check_license_compliance(repo, body, files, lic_bytes, extra_docs=extra_docs)
+    else:
+        fails += check_license_compliance(repo, body, None, None, extra_docs=None)
     desc = gh_json(["api", f"repos/{ORG}/{repo}"])
     if not ((desc or {}).get("description") or "").strip():
         warns.append("description empty (SEO/link-preview)")
@@ -1340,6 +1617,9 @@ def verify():
     return result
 
 if __name__ == "__main__":
+    if "--self-test" in sys.argv[1:]:
+        run_self_test()
+        sys.exit(0)
     result = verify()
     print(json.dumps(result, indent=2))
     counts = {}

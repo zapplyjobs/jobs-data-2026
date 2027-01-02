@@ -1099,16 +1099,18 @@ class ReadmeCadenceCopyTest(unittest.TestCase):
 
     def test_readme_truth_reads_the_cadence_copy(self):
         import base64
-        table = "| **Co** | **Role** |\n| --- | --- |\n| a | b |\n"
+        table = "| **Co** | **Role** |\n| --- | --- |\n| a | b |\n\n---\n\n" + voas._SELFTEST_CANONICAL_DATA_REUSE + "\n"
+        lic_b64 = base64.b64encode(voas._SELFTEST_CANONICAL_LICENSE.encode("utf-8")).decode()
 
         def reading(body):
             saved = (voas.gh_json, voas._repo_tree, voas._registry_boards, voas.NOW)
             try:
                 voas.NOW = self.NOW_
                 voas._registry_boards = lambda: [("b", "board")]
-                voas._repo_tree = lambda repo: {"images/covers/cover.png": "sha"}
+                voas._repo_tree = lambda repo: {"images/covers/cover.png": "sha", "LICENSE": "sha", "README.md": "sha"}
                 voas.gh_json = lambda args, attempts=3: (
                     {"content": base64.b64encode(body.encode()).decode()} if args[1].endswith("/contents/README.md")
+                    else {"content": lic_b64} if args[1].endswith("/contents/LICENSE")
                     else {"description": "d", "pushed_at": self.FRESH["pushed_at"]})
                 return voas.c_readme_truth()
             finally:
@@ -1119,6 +1121,156 @@ class ReadmeCadenceCopyTest(unittest.TestCase):
         status, ev, _ = reading("Fresh jobs, updated daily.\n" + table)
         self.assertEqual(status, "RED", ev)
         self.assertIn("cadence copy contradiction", ev)
+
+
+class LicenseComplianceTest(unittest.TestCase):
+    """DEC-2027-01-01-LEGAL-BOARD-LICENSE Layer 1 (SHA-256 pin) & Layer 2 (forbidden tokens / llms.txt)."""
+
+    LIC_BYTES = voas._SELFTEST_CANONICAL_LICENSE.encode("utf-8")
+    DATA_REUSE = voas._SELFTEST_CANONICAL_DATA_REUSE
+    BASE_TREE = {"README.md", "LICENSE", "images/covers/cover.png"}
+
+    def _readme(self, prefix="# Board\n\nUpdated every 10 minutes.\n\n---\n\n", suffix="\n"):
+        return prefix + self.DATA_REUSE + suffix
+
+    def test_positive_control_canonical_license_with_historical_mit_and_cc_by_passes(self):
+        self.assertIn("MIT", voas._SELFTEST_CANONICAL_LICENSE)
+        self.assertIn("CC BY-NC-SA 4.0", voas._SELFTEST_CANONICAL_LICENSE)
+        self.assertEqual(
+            voas.check_license_compliance("b", self._readme(), self.BASE_TREE, self.LIC_BYTES, extra_docs={}),
+            [],
+        )
+
+    def test_crlf_normalization_and_section_delimiters_pass(self):
+        lic_crlf = self.LIC_BYTES.replace(b"\n", b"\r\n")
+        for suffix in ("\n", "\n\n---\n\nFooter text\n", "\n\n## Contributing\nOpen an issue.\n"):
+            readme_crlf = self._readme(suffix=suffix).replace("\n", "\r\n")
+            self.assertEqual(
+                voas.check_license_compliance("b", readme_crlf, self.BASE_TREE, lic_crlf, extra_docs={}),
+                [],
+                f"failed for suffix={suffix!r}",
+            )
+
+    def test_layer1_license_missing_or_unreadable_fails(self):
+        fails = voas.check_license_compliance("b", self._readme(), self.BASE_TREE - {"LICENSE"}, self.LIC_BYTES)
+        self.assertTrue(any("LICENSE missing/unreadable" in f for f in fails), fails)
+        fails = voas.check_license_compliance("b", self._readme(), self.BASE_TREE, None)
+        self.assertTrue(any("LICENSE missing/unreadable" in f for f in fails), fails)
+
+    def test_layer1_license_one_byte_drift_and_trailing_newline_strip_fail(self):
+        mutated = self.LIC_BYTES.replace(b"2027-01-01", b"2027-01-02", 1)
+        fails = voas.check_license_compliance("b", self._readme(), self.BASE_TREE, mutated)
+        self.assertTrue(any("LICENSE SHA-256 drift" in f for f in fails), fails)
+        no_trailing_nl = self.LIC_BYTES[:-1]
+        fails = voas.check_license_compliance("b", self._readme(), self.BASE_TREE, no_trailing_nl)
+        self.assertTrue(any("LICENSE SHA-256 drift" in f for f in fails), fails)
+
+    def test_layer1_data_reuse_missing_duplicate_or_one_byte_drift_fails(self):
+        fails = voas.check_license_compliance("b", "# Board\n\nNo reuse block.\n", self.BASE_TREE, self.LIC_BYTES)
+        self.assertTrue(any("## Data & Reuse section missing" in f for f in fails), fails)
+
+        dup = self._readme() + "\n---\n\n" + self.DATA_REUSE + "\n"
+        fails = voas.check_license_compliance("b", dup, self.BASE_TREE, self.LIC_BYTES)
+        self.assertTrue(any("appears 2 times" in f for f in fails), fails)
+
+        drifted = self._readme().replace("support@zapply.jobs", "support@zapply.jobz")
+        fails = voas.check_license_compliance("b", drifted, self.BASE_TREE, self.LIC_BYTES)
+        self.assertTrue(any("## Data & Reuse SHA-256 drift" in f for f in fails), fails)
+
+    def test_layer2_forbidden_tokens_outside_pinned_blocks_fail_case_insensitively(self):
+        for tok in voas.FORBIDDEN_LICENSE_TOKENS:
+            variant = tok.lower() if tok[0].isupper() else tok.upper()
+            readme = f"# Board\n\nNote: {variant} allowed here.\n\n---\n\n{self.DATA_REUSE}\n"
+            fails = voas.check_license_compliance("b", readme, self.BASE_TREE, self.LIC_BYTES)
+            self.assertTrue(any(tok in f for f in fails), f"token {tok!r} missed: {fails}")
+
+    def test_layer2_unexpected_llms_txt_anywhere_fails(self):
+        for p in ("llms.txt", "docs/llms.txt", "LLMS.TXT"):
+            fails = voas.check_license_compliance("b", self._readme(), self.BASE_TREE | {p}, self.LIC_BYTES)
+            self.assertTrue(any("unexpected llms.txt present" in f for f in fails), f"{p}: {fails}")
+
+    def test_layer2_extra_docs_scan_fail_closed_and_never_scans_license(self):
+        tree = self.BASE_TREE | {"CONTRIBUTING.md", "docs/guide.html", "notes.txt"}
+        clean_extra = {"CONTRIBUTING.md": "Open a PR.", "docs/guide.html": "<p>Guide</p>", "notes.txt": "Notes"}
+        self.assertEqual(voas.check_license_compliance("b", self._readme(), tree, self.LIC_BYTES, extra_docs=clean_extra), [])
+
+        # Forbidden token in extra doc
+        bad_extra = dict(clean_extra, **{"docs/guide.html": "<p>Licensed under CC0 1.0</p>"})
+        fails = voas.check_license_compliance("b", self._readme(), tree, self.LIC_BYTES, extra_docs=bad_extra)
+        self.assertTrue(any("docs/guide.html" in f and "CC0" in f for f in fails), fails)
+
+        # Unreadable extra doc (None or omitted) fails closed
+        unreadable_extra = dict(clean_extra, **{"notes.txt": None})
+        fails = voas.check_license_compliance("b", self._readme(), tree, self.LIC_BYTES, extra_docs=unreadable_extra)
+        self.assertTrue(any("extra doc unreadable: notes.txt" in f for f in fails), fails)
+        fails = voas.check_license_compliance("b", self._readme(), tree, self.LIC_BYTES, extra_docs=None)
+        self.assertTrue(any("extra doc unreadable" in f for f in fails), fails)
+
+        # Explicitly passing LICENSE in extra_docs must never trigger Layer 2
+        with_lic = dict(clean_extra, **{"LICENSE": voas._SELFTEST_CANONICAL_LICENSE})
+        self.assertEqual(voas.check_license_compliance("b", self._readme(), tree, self.LIC_BYTES, extra_docs=with_lic), [])
+
+    def test_tree_unreadable_fails_closed(self):
+        fails = voas.check_license_compliance("b", self._readme(), None, None)
+        self.assertTrue(any("repo tree unreadable" in f for f in fails), fails)
+
+    def test_c_readme_truth_wiring_covers_pipeline_and_non_pipeline_repos(self):
+        import base64
+        lic_b64 = base64.b64encode(self.LIC_BYTES).decode()
+        ok_readme = self._readme()
+        now_ = datetime.datetime(2026, 12, 13, 22, 0, tzinfo=datetime.timezone.utc)
+
+        def run_case(tree_map, contents_map):
+            saved = (voas.gh_json, voas._repo_tree, voas._registry_boards, voas.NOW)
+            try:
+                voas.NOW = now_
+                voas._registry_boards = lambda: [("resume-samples-2026", "curated")]
+                voas._repo_tree = lambda repo: tree_map
+                def fake_gh(args, attempts=3):
+                    ep = args[1]
+                    for path, raw in contents_map.items():
+                        if ep.endswith(f"/contents/{path}"):
+                            if raw is None:
+                                return None
+                            return {"content": base64.b64encode(raw).decode()}
+                    return {"description": "d", "pushed_at": "2026-12-13T21:45:00Z"}
+                voas.gh_json = fake_gh
+                return voas.c_readme_truth()
+            finally:
+                voas.gh_json, voas._repo_tree, voas._registry_boards, voas.NOW = saved
+
+        status, ev, _ = run_case(
+            {"README.md": "s1", "LICENSE": "s2", "CONTRIBUTING.md": "s3"},
+            {"README.md": ok_readme.encode(), "LICENSE": self.LIC_BYTES, "CONTRIBUTING.md": b"Clean doc."},
+        )
+        self.assertEqual(status, "GREEN", ev)
+
+        # Poisoned extra doc -> RED
+        status, ev, _ = run_case(
+            {"README.md": "s1", "LICENSE": "s2", "CONTRIBUTING.md": "s3"},
+            {"README.md": ok_readme.encode(), "LICENSE": self.LIC_BYTES, "CONTRIBUTING.md": b"Contact hello@zapply.com"},
+        )
+        self.assertEqual(status, "RED", ev)
+        self.assertIn("hello@zapply.com", ev)
+
+        # Unexpected llms.txt -> RED
+        status, ev, _ = run_case(
+            {"README.md": "s1", "LICENSE": "s2", "llms.txt": "s4"},
+            {"README.md": ok_readme.encode(), "LICENSE": self.LIC_BYTES},
+        )
+        self.assertEqual(status, "RED", ev)
+        self.assertIn("llms.txt", ev)
+
+        # Missing LICENSE fetch (API returns None) -> RED
+        status, ev, _ = run_case(
+            {"README.md": "s1", "LICENSE": "s2"},
+            {"README.md": ok_readme.encode(), "LICENSE": None},
+        )
+        self.assertEqual(status, "RED", ev)
+        self.assertIn("LICENSE missing/unreadable", ev)
+
+    def test_self_test_entrypoint_passes(self):
+        voas.run_self_test()
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
